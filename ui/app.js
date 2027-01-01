@@ -510,18 +510,48 @@ function main() {
       return await api.call(cmd, args);
     } finally {
       fileOps--;
+      // обычно команда сама просит список с нужным клипом; не попросила (ошибка) — обновим здесь
+      setTimeout(() => clipsDirty && !fileOps && !winHidden && loadClips().catch(() => {}));
     }
   }
 
-  async function loadClips(selectPath) {
+  // Список читается по одному разу. Попросили ещё раз, пока он читается, — прочитаем заново, а на
+  // экран попадёт только последний, с последним названным клипом. Ждут все одного и того же.
+  let listing = null;
+  function loadClips(selectPath) {
     if (winHidden) {
       clipsDirty = true;
       if (selectPath) S.pendingSelect = selectPath;
-      return;
+      return Promise.resolve();
     }
     clipsDirty = false;
-    const list = await call("list_clips", {}, "Не удалось прочитать папку клипов");
+    if (listing) {
+      listing.again = true;
+      if (selectPath) listing.select = selectPath;
+      return listing.done;
+    }
+    const job = (listing = { again: false, select: selectPath });
+    job.done = (async () => {
+      try {
+        let list;
+        do {
+          job.again = false;
+          list = await call("list_clips", {}, "Не удалось прочитать папку клипов");
+        } while (job.again && !winHidden);
+        listing = null;
+        if (winHidden) return loadClips(job.select); // спрятали, пока читали, — отложим до показа
+        showClips(list, job.select);
+      } finally {
+        if (listing === job) listing = null;
+      }
+    })();
+    return job.done;
+  }
+
+  function showClips(list, selectPath) {
     S.clips = list;
+    const keys = new Set(list.map(thumbKey));
+    for (const k of listThumbs.keys()) if (!keys.has(k)) listThumbs.delete(k);
     // список мог измениться (удалили, обрезали, сохранили) — перестраиваем его всегда;
     // готовые превью встают на место из памяти, без мигания
     renderClipList();
@@ -2052,7 +2082,7 @@ function main() {
     if (current) releaseMedia();
     list.forEach((c) => thumbs.forget(c.path));
     try {
-      const r = await api.call("delete_clips", { paths: [...paths] });
+      const r = await fileOp("delete_clips", { paths: [...paths] });
       S.picked.clear();
       if (current) {
         keepEdits(); // клип могут вернуть из корзины
@@ -2065,7 +2095,7 @@ function main() {
         ms: 9000,
         run: async () => {
           try {
-            const back = await api.call("undo_delete", { batch: r.batch });
+            const back = await fileOp("undo_delete", { batch: r.batch });
             toast("Возвращено", back.length === 1 ? "Клип снова в списке" : `${back.length} шт. снова в списке`, "check");
             await loadClips(back[0]);
           } catch (e) {
@@ -2109,6 +2139,7 @@ function main() {
       const e = await fileOp("rename_clip", { path: c.path, name });
       thumbs.forget(c.path);
       edits.move(c.path, e);
+      if (listThumbs.has(thumbKey(c))) listThumbs.set(thumbKey(e), listThumbs.get(thumbKey(c)));
       // тот же клип под новым именем: отрезок, монтаж и место остаются
       if (S.clip === c) {
         if (S.unveiled === c.path) S.unveiled = e.path;
