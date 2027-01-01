@@ -97,6 +97,15 @@ pub fn trim_expected(src_bytes: u64, src_secs: f64, start: f64, end: f64, limit:
     limit.map_or(est, |l| est.min(l))
 }
 
+/// Размер последних `secs` секунд буфера: доля по времени с запасом на пиковый битрейт
+/// (последние секунды могли быть тяжелее среднего), но не больше всего буфера.
+fn tail_expected(bytes: u64, buffered_secs: f64, secs: u32) -> u64 {
+    if buffered_secs <= 0.0 {
+        return bytes;
+    }
+    ((bytes as f64 * secs as f64 / buffered_secs * crate::PEAK_RATIO).ceil() as u64).min(bytes)
+}
+
 /// Сколько оперативной памяти в компьютере — интерфейс сравнивает с размером буфера.
 pub fn ram_total() -> Option<u64> {
     static T: OnceLock<Option<u64>> = OnceLock::new();
@@ -256,16 +265,18 @@ pub fn ensure_space(app: &AppHandle, expected: u64, what: &str) -> Result<(), St
     save_blocked(app, expected).map_or(Ok(()), |r| Err(format!("{r} — {what}")))
 }
 
-/// Ожидаемый размер повтора: столько, сколько сейчас в буфере.
-pub fn replay_expected(app: &AppHandle) -> u64 {
+/// Ожидаемый размер повтора: столько, сколько сейчас в буфере, или его последние `seconds`.
+pub fn replay_expected(app: &AppHandle, seconds: Option<u32>) -> u64 {
     let i = lock(app);
-    match &i.status {
-        Some(s) => s.buffer_bytes as u64,
+    let (bytes, secs) = match &i.status {
+        Some(s) => (s.buffer_bytes as u64, s.buffered_secs),
         None => {
             let h = i.capture.as_ref().map_or(1080, |c| c.height);
-            bytes_for(i.settings.bitrate_mbps(h), (i.settings.buffer_minutes * 60.0).round() as u64)
+            let secs = i.settings.buffer_minutes * 60.0;
+            (bytes_for(i.settings.bitrate_mbps(h), secs.round() as u64), secs)
         }
-    }
+    };
+    seconds.map_or(bytes, |s| tail_expected(bytes, secs, s))
 }
 
 /// Полноценную запись можно начать, только если на диск влезает хотя бы минута.
@@ -337,6 +348,13 @@ mod tests {
         assert_eq!(classify(true, false, false), FolderState::NoAccess);
         assert_eq!(classify(true, true, false), FolderState::NoAccess);
         assert_eq!(classify(true, true, true), FolderState::Ok);
+    }
+
+    #[test]
+    fn short_save_needs_only_its_part_of_the_buffer() {
+        assert_eq!(tail_expected(300 * MB, 300.0, 30), 45 * MB);
+        assert_eq!(tail_expected(300 * MB, 20.0, 30), 300 * MB, "в буфере меньше 30 с");
+        assert_eq!(tail_expected(300 * MB, 0.0, 30), 300 * MB);
     }
 
     #[test]

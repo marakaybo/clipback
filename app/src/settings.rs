@@ -56,11 +56,15 @@ pub struct Settings {
     pub hotkey_screenshot: String,
     /// Начать / остановить полноценную запись.
     pub hotkey_record: String,
+    /// Сохранить последние 30 секунд. Пусто — клавиша выключена.
+    pub hotkey_save_short: String,
     /// Звук системы (всё, что слышно в наушниках).
     pub system_audio: bool,
     pub mic: bool,
     /// Id микрофона; None — по умолчанию в Windows.
     pub mic_device: Option<String>,
+    /// Имя выбранного микрофона: по нему ядро найдёт его снова, когда Windows сменит id.
+    pub mic_name: Option<String>,
     /// Усиление микрофона (1.0 — как есть).
     pub mic_gain: f32,
     /// Автоусиление голоса (не зависит от громкости микрофона в Windows).
@@ -122,9 +126,11 @@ impl Default for Settings {
             hotkey_save: "Alt+F10".into(),
             hotkey_screenshot: "Alt+F1".into(),
             hotkey_record: "Alt+F9".into(),
+            hotkey_save_short: "Alt+F8".into(),
             system_audio: true,
             mic: false,
             mic_device: None,
+            mic_name: None,
             mic_gain: 1.0,
             mic_agc: true,
             audio_mode: "simple".into(),
@@ -229,6 +235,16 @@ impl Settings {
                 *k = def;
             }
         }
+        // эту клавишу можно выключить, поэтому пустая остаётся пустой. Совпала с другой (у кого-то
+        // Alt+F8 уже занята своим действием) — важнее старая: иначе после обновления висела бы ошибка
+        let short = self.hotkey_save_short.trim().to_string();
+        let taken = [&self.hotkey_overlay, &self.hotkey_save, &self.hotkey_screenshot, &self.hotkey_record]
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(&short));
+        self.hotkey_save_short = if taken { String::new() } else { short };
+        // у микрофона «по умолчанию в Windows» имени нет
+        let named = self.mic_device.is_some();
+        self.mic_name = self.mic_name.map(|n| n.trim().to_string()).filter(|n| named && !n.is_empty());
         self
     }
 
@@ -249,7 +265,8 @@ impl Settings {
         (base * area * fps.sqrt()).round().clamp(2.0, 120.0) as u32
     }
 
-    /// Нужно ли перезапускать захват после смены настроек.
+    /// Нужно ли перезапускать захват после смены настроек. `mic_name` не в счёт: это примета
+    /// того же микрофона, сам микрофон задаёт `mic_device`.
     pub fn capture_changed(&self, other: &Settings) -> bool {
         self.fps != other.fps
             || self.quality != other.quality
@@ -268,6 +285,7 @@ impl Settings {
     }
 
     /// Настройки звука для ядра.
+    // СЛИЯНИЕ 0.6: когда в ядре появится `mic_name`, передать сюда `self.mic_name.clone()`.
     pub fn audio_config(&self) -> clipback_core::mixer::AudioConfig {
         let apps = if self.audio_mode == "advanced" {
             self.app_tracks
@@ -323,6 +341,31 @@ mod tests {
         assert_eq!(s.fps, 30);
         assert_eq!(s.hotkey_overlay, "Alt+Z");
         assert_eq!(s.buffer_minutes, 5.0);
+    }
+
+    #[test]
+    fn short_save_hotkey_can_be_off() {
+        let load = |json: &str| serde_json::from_str::<Settings>(json).unwrap().sanitized().hotkey_save_short;
+        assert_eq!(load("{}"), "Alt+F8", "настройки прошлой версии");
+        assert_eq!(load(r#"{"hotkeySaveShort": ""}"#), "", "выключена");
+        assert_eq!(load(r#"{"hotkeySaveShort": "  "}"#), "");
+        assert_eq!(load(r#"{"hotkeySaveShort": "Ctrl+Shift+S"}"#), "Ctrl+Shift+S");
+        // Alt+F8 уже занята своим действием — старое важнее
+        assert_eq!(load(r#"{"hotkeyScreenshot": "alt+f8"}"#), "");
+        let json = serde_json::to_value(Settings { hotkey_save_short: String::new(), ..Settings::default() }).unwrap();
+        assert_eq!(json["hotkeySaveShort"], "");
+    }
+
+    #[test]
+    fn mic_name_belongs_to_a_chosen_device() {
+        let load = |json: &str| serde_json::from_str::<Settings>(json).unwrap().sanitized().mic_name;
+        assert_eq!(load("{}"), None);
+        assert_eq!(load(r#"{"micDevice": "{0.0.1}", "micName": " Микрофон (HyperX) "}"#).as_deref(), Some("Микрофон (HyperX)"));
+        assert_eq!(load(r#"{"micDevice": "{0.0.1}", "micName": ""}"#), None);
+        assert_eq!(load(r#"{"micDevice": null, "micName": "Микрофон (HyperX)"}"#), None, "выбран «по умолчанию»");
+        let a = Settings { mic_device: Some("{0.0.1}".into()), ..Settings::default() };
+        let b = Settings { mic_name: Some("Микрофон (HyperX)".into()), ..a.clone() };
+        assert!(!a.capture_changed(&b), "имя того же микрофона — без перезапуска записи");
     }
 
     #[test]

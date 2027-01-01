@@ -40,10 +40,19 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 // ---------- состояние ----------
 
+/// Сколько секунд сохраняет клавиша «последние 30 секунд».
+const SHORT_SECS: u32 = 30;
+
+/// Во сколько раз битрейт в тяжёлых сценах выше заданного — для оценки размера буфера.
+// СЛИЯНИЕ 0.6: заменить на `clipback_core::encoder::PEAK_RATIO`, когда она появится в ядре.
+pub(crate) const PEAK_RATIO: f64 = 1.5;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Overlay,
     Save,
+    /// Последние `SHORT_SECS` секунд.
+    SaveShort,
     Screenshot,
     Record,
 }
@@ -163,6 +172,7 @@ struct StateDto {
     folder_problem: Option<String>,
     /// Оперативной памяти в компьютере (байты) — для оценки буфера в настройках.
     mem_total: Option<u64>,
+    peak_ratio: f64,
     settings: Settings,
     version: &'static str,
     portable: bool,
@@ -182,6 +192,7 @@ fn dto(i: &Inner) -> StateDto {
         disk_free: storage::cached_free(&i.settings.out_dir),
         folder_problem: storage::problem_text(i.settings.fast_replay),
         mem_total: storage::ram_total(),
+        peak_ratio: PEAK_RATIO,
         settings: i.settings.clone(),
         version: env!("CARGO_PKG_VERSION"),
         portable: update::is_portable(),
@@ -666,7 +677,8 @@ fn current_game_label(app: &AppHandle) -> Option<String> {
     lock(app).last_game.clone()
 }
 
-fn save_replay(app: &AppHandle) {
+/// Сохранить повтор: весь буфер или последние `seconds` секунд.
+fn save_replay(app: &AppHandle, seconds: Option<u32>) {
     let label = current_game_label(app);
     let (tx, settings) = {
         let i = lock(app);
@@ -677,8 +689,11 @@ fn save_replay(app: &AppHandle) {
         return;
     };
     let dest = util::clip_dir(&settings.out_dir, label.as_deref(), settings.game_folders);
-    let expected = storage::replay_expected(app);
-    let command = if settings.fast_replay {
+    let expected = storage::replay_expected(app, seconds);
+    // СЛИЯНИЕ 0.6: сейчас `StageReplay` умеет только весь буфер, поэтому короткий клип пишется сразу
+    // в папку клипов. Когда в ядре у неё появится `seconds`, передать его и убрать `seconds.is_none()`;
+    // проверку места для `Save` тогда же перенести в её замыкание (на поток записи).
+    let command = if settings.fast_replay && seconds.is_none() {
         let stage = settings.replay_stage_dir;
         Command::StageReplay { label, prepare: Box::new(move || {
             std::fs::create_dir_all(&stage)?;
@@ -692,7 +707,7 @@ fn save_replay(app: &AppHandle) {
             show_toast(app, &r, "Клип не сохранён — повтор пока в памяти", "error");
             return;
         }
-        Command::Save { seconds: None, label, dir: Some(dest) }
+        Command::Save { seconds, label, dir: Some(dest) }
     };
     if tx.send(command).is_err() {
         show_toast(app, "Не удалось сохранить повтор", "Запись буфера уже остановлена", "error");
@@ -886,7 +901,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
             "open" => main_window::show(app),
-            "save" => save_replay(app),
+            "save" => save_replay(app, None),
             "record" => toggle_record(app),
             "rec" => {
                 if lock(app).recorder.is_some() {
@@ -950,7 +965,11 @@ fn register_hotkeys(app: &AppHandle) {
         (&s.hotkey_save, Action::Save, "сохранение"),
         (&s.hotkey_screenshot, Action::Screenshot, "скриншот"),
         (&s.hotkey_record, Action::Record, "запись"),
+        (&s.hotkey_save_short, Action::SaveShort, "последние 30 секунд"),
     ] {
+        if combo.is_empty() {
+            continue; // выключена в настройках
+        }
         match combo.parse::<Shortcut>() {
             Ok(sc) => match gs.register(sc) {
                 Ok(()) => map.push((sc, action)),
@@ -971,7 +990,8 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
     let action = lock(app).hotkeys.iter().find(|(s, _)| s.id() == sc.id()).map(|(_, a)| *a);
     match action {
         Some(Action::Overlay) => toggle_overlay(app),
-        Some(Action::Save) => save_replay(app),
+        Some(Action::Save) => save_replay(app, None),
+        Some(Action::SaveShort) => save_replay(app, Some(SHORT_SECS)),
         Some(Action::Record) => toggle_record(app),
         Some(Action::Screenshot) => {
             let app = app.clone();
@@ -1020,7 +1040,7 @@ fn set_recording(app: AppHandle, on: bool) {
 
 #[tauri::command]
 fn save_replay_cmd(app: AppHandle) {
-    save_replay(&app)
+    save_replay(&app, None)
 }
 
 #[tauri::command]
@@ -1490,9 +1510,10 @@ fn set_settings(app: AppHandle, settings: Settings) -> Res<Settings> {
         let dir = new.out_dir.clone();
         std::thread::spawn(move || trash::flush_leftovers(&dir));
     }
-    if (&old.hotkey_overlay, &old.hotkey_save, &old.hotkey_screenshot, &old.hotkey_record)
-        != (&new.hotkey_overlay, &new.hotkey_save, &new.hotkey_screenshot, &new.hotkey_record)
-    {
+    let keys = |s: &Settings| {
+        [&s.hotkey_overlay, &s.hotkey_save, &s.hotkey_screenshot, &s.hotkey_record, &s.hotkey_save_short].map(String::clone)
+    };
+    if keys(&old) != keys(&new) {
         register_hotkeys(&app);
     }
     if new.auto_clean && (!old.auto_clean || old.clean_max_gb != new.clean_max_gb || old.clean_max_days != new.clean_max_days) {
