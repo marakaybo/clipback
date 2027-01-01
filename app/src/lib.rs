@@ -1860,6 +1860,8 @@ pub fn run() {
             report::reveal_report,
             open_clips_folder,
             export::copy_clip,
+            export::copy_trim,
+            export::share_trim,
             start_drag,
             copy_image,
             set_favorite,

@@ -60,7 +60,7 @@ fn run(app: AppHandle, path: String, pieces: Vec<(f64, f64)>, audio: ExportAudio
     Ok(MontageOut { clip, duration: r.duration, pieces: r.pieces })
 }
 
-fn save(
+pub(crate) fn save(
     p: &Path,
     dst: &Path,
     pieces: &[(f64, f64)],
@@ -104,6 +104,12 @@ mod tests {
     #[test]
     #[ignore = "requires ffmpeg and the Windows hardware video encoder"]
     fn mixdown_audio_outputs() {
+        // оглавление — в начале файла при любом качестве
+        let fast = |p: &Path| {
+            let b = std::fs::read(p).unwrap();
+            let at = |tag: &[u8]| b.windows(4).position(|w| w == tag).unwrap();
+            at(b"moov") < at(b"mdat")
+        };
         let dir = std::env::temp_dir().join(format!("clipback-mixdown-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("source.mp4");
@@ -125,6 +131,7 @@ mod tests {
             let montage = dir.join("montage.mp4");
             save(&src, &montage, &pieces, selection, quality, &mut |_| {}).unwrap();
             for path in [Path::new(&trim.clip.path), &montage] {
+                assert!(fast(path), "{path:?} {quality:?}");
                 let info = mux::clip_info(path).unwrap();
                 assert_eq!(info.audio_tracks, 1);
                 let decoded = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path)
@@ -151,6 +158,13 @@ mod tests {
         assert_eq!(mux::clip_info(&montage).unwrap().audio_tracks, 0);
         save(&src, &montage, &pieces, ExportAudio::default(), None, &mut |_| {}).unwrap();
         assert_eq!(mux::clip_info(&montage).unwrap().audio_names, ["Микрофон", "Discord"]);
+        // замена исходника: тот же файл, временных рядом не остаётся
+        let trim = clips::trim(&src, 0.0, 1.5, true, ExportAudio::default(), None, &mut |_| {}, &CANCEL).unwrap();
+        assert_eq!(Path::new(&trim.clip.path), src);
+        assert!(fast(&src));
+        assert_eq!(mux::clip_info(&src).unwrap().audio_names, ["Микрофон", "Discord"]);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e != "mp4")).collect();
+        assert!(left.is_empty(), "{left:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
