@@ -159,6 +159,7 @@ pub fn write_report(dest: &Path, log_dir: &Path, settings_path: &Path, info: &st
 /// Окно «Сохранить как» → zip. Возвращает путь к файлу или None, если человек передумал.
 #[tauri::command]
 pub async fn save_report(app: AppHandle, window: tauri::Window) -> Result<Option<String>, String> {
+    let _job = crate::main_window::Job::start();
     let stamp = clipback_core::util::file_stamp().replace(' ', "_");
     let mut d = app.dialog().file().set_file_name(format!("clipback-report-{stamp}.zip")).add_filter("Архив zip", &["zip"]);
     if let Ok(dir) = app.path().desktop_dir() {

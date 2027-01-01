@@ -112,20 +112,27 @@ pub fn open_releases_page() {
     }
 }
 
+fn info(u: &Update) -> UpdateInfo {
+    UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default(), portable: is_portable() }
+}
+
+/// Последнее найденное обновление: главного окна могло не быть, когда пришло `update-available`.
+#[tauri::command]
+pub fn pending_update(app: AppHandle) -> Option<UpdateInfo> {
+    app.state::<UpdateState>().pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(info)
+}
+
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
     let found = find(&app).await?;
-    let info = found.as_ref().map(|u| UpdateInfo {
-        version: u.version.clone(),
-        notes: u.body.clone().unwrap_or_default(),
-        portable: is_portable(),
-    });
+    let info = found.as_ref().map(info);
     *app.state::<UpdateState>().pending.lock().unwrap_or_else(|e| e.into_inner()) = found;
     Ok(info)
 }
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    let _job = crate::main_window::Job::start();
     let pending = app.state::<UpdateState>().pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let update = match pending {
         Some(u) => u,

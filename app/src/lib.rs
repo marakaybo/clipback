@@ -5,6 +5,7 @@ mod clips;
 mod export;
 mod indicator;
 mod library;
+mod main_window;
 mod montage;
 mod nvidia;
 mod power;
@@ -124,6 +125,25 @@ struct AppState {
     trash: trash::Trash,
     /// Поток, который дописывает и закрывает остановленный рекордер.
     stopper: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AppState {
+    fn new(settings: Settings, cfg_dir: &Path) -> Self {
+        AppState {
+            inner: Mutex::new(Inner { settings, ..Default::default() }),
+            settings_path: cfg_dir.join("settings.json"),
+            generation: AtomicU64::new(0),
+            toast_seq: AtomicU64::new(0),
+            overlay_seq: AtomicU64::new(0),
+            peaks: Mutex::new(Default::default()),
+            rec_item: Mutex::new(None),
+            record_item: Mutex::new(None),
+            favorites: Mutex::new(library::Favorites::load(cfg_dir.join("favorites.json"))),
+            hidden: Mutex::new(library::Favorites::load(cfg_dir.join("hidden.json"))),
+            trash: trash::Trash::default(),
+            stopper: Mutex::new(None),
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -707,17 +727,6 @@ fn take_screenshot(app: &AppHandle) -> Result<clips::ClipEntry, String> {
 
 // ---------- окна ----------
 
-fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-    // пока окно было спрятано, тики буфера и список клипов ему не обновлялись
-    let _ = app.emit_to("main", "main-shown", ());
-    emit_state(app);
-}
-
 /// Спрятать оверлей: сначала интерфейс плавно гаснет, потом окно скрывается.
 fn hide_overlay(app: &AppHandle) {
     let Some(w) = app.get_webview_window("overlay") else { return };
@@ -825,42 +834,8 @@ fn init_script(mode: &str, hidden: bool) -> String {
     format!("window.__CLIPBACK_MODE__ = '{mode}';{flag}")
 }
 
-fn create_windows(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
-    let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Clipback")
-        .inner_size(1320.0, 820.0)
-        .min_inner_size(980.0, 620.0)
-        .theme(Some(tauri::Theme::Dark))
-        .background_color(tauri::window::Color(17, 18, 20, 255))
-        .initialization_script(init_script("window", start_hidden))
-        .visible(!start_hidden)
-        // wry при создании переводит фокус в страницу: у спрятанного окна это отняло бы его
-        // у игры, а страница по событию focus решила бы, что её показали
-        .focused(!start_hidden)
-        .center()
-        .build()?;
-    let handle = app.clone();
-    main.on_window_event(move |e| match e {
-        WindowEvent::CloseRequested { api, .. } => {
-            if lock(&handle).settings.close_to_tray {
-                api.prevent_close();
-                if let Some(w) = handle.get_webview_window("main") {
-                    let _ = w.hide();
-                }
-                // спрятанное окно WebView2 не считает скрытым — видео продолжало бы играть
-                let _ = handle.emit_to("main", "main-hidden", ());
-            } else {
-                handle.exit(0);
-            }
-        }
-        WindowEvent::Resized(_) => {
-            if handle.get_webview_window("main").is_some_and(|w| w.is_minimized().unwrap_or(false)) {
-                let _ = handle.emit_to("main", "main-hidden", ());
-            }
-        }
-        _ => {}
-    });
-
+/// Окна, которые живут всё время работы программы. Главного среди них нет — см. `main_window`.
+fn create_windows(app: &AppHandle) -> tauri::Result<()> {
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("Clipback — оверлей")
         .initialization_script(init_script("overlay", true))
@@ -932,7 +907,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
-            "open" => show_main(app),
+            "open" => main_window::show(app),
             "save" => save_replay(app),
             "record" => toggle_record(app),
             "rec" => {
@@ -952,7 +927,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_tray_icon_event(|tray, e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                show_main(tray.app_handle());
+                main_window::show(tray.app_handle());
             }
         })
         .build(app)?;
@@ -1078,7 +1053,13 @@ fn toggle_record_cmd(app: AppHandle) {
 /// Долгая работа (диск, перекодирование, COM) — в отдельном потоке: иначе она занимает
 /// поток асинхронных команд, и опрос состояния и микшера ждёт, пока идёт экспорт.
 pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+    // внутри замыкания: работа идёт до конца, даже если окно, которое её просило, закрылось
+    tauri::async_runtime::spawn_blocking(move || {
+        let _job = main_window::Job::start();
+        f()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1685,6 +1666,7 @@ fn watch_mic(app: AppHandle) {
 
 #[tauri::command]
 async fn pick_folder(app: AppHandle, window: tauri::Window) -> Option<String> {
+    let _job = main_window::Job::start();
     let start = out_dir(&app);
     // окно выбора привязано к окну, из которого его открыли, — поверх оверлея, а не под ним
     let mut d = app.dialog().file().set_directory(start);
@@ -1710,7 +1692,7 @@ fn hide_overlay_cmd(app: AppHandle) {
 #[tauri::command]
 fn show_main_cmd(app: AppHandle) {
     hide_overlay(&app);
-    show_main(&app)
+    main_window::show(&app)
 }
 
 #[tauri::command]
@@ -1798,7 +1780,7 @@ pub fn run() {
 
     tauri::Builder::default()
         // второй запуск просто показывает уже открытое окно
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| main_window::show(app)))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, sc, e| {
@@ -1828,8 +1810,7 @@ pub fn run() {
             clipback_core::util::set_logger(|m| log(m));
             log(format!("Clipback {} запущен", env!("CARGO_PKG_VERSION")));
 
-            let settings_path = cfg_dir.join("settings.json");
-            let settings = Settings::load(&settings_path);
+            let settings = Settings::load(&cfg_dir.join("settings.json"));
             let _ = std::fs::create_dir_all(&settings.out_dir);
             // клипы, которые не успели уйти в корзину в прошлый раз
             trash::flush_leftovers(&settings.out_dir);
@@ -1837,23 +1818,14 @@ pub fn run() {
             // дорожки клипа для плеера (export::preview_tracks)
             let _ = app.asset_protocol_scope().allow_directory(export::tracks_dir(), true);
             let record = settings.record_on_start;
-            app.manage(AppState {
-                inner: Mutex::new(Inner { settings, ..Default::default() }),
-                settings_path,
-                generation: AtomicU64::new(0),
-                toast_seq: AtomicU64::new(0),
-                overlay_seq: AtomicU64::new(0),
-                peaks: Mutex::new(Default::default()),
-                rec_item: Mutex::new(None),
-            record_item: Mutex::new(None),
-            favorites: Mutex::new(library::Favorites::load(cfg_dir.join("favorites.json"))),
-            hidden: Mutex::new(library::Favorites::load(cfg_dir.join("hidden.json"))),
-            trash: trash::Trash::default(),
-            stopper: Mutex::new(None),
-            });
+            app.manage(AppState::new(settings, &cfg_dir));
 
             widgets::init(&handle);
-            create_windows(&handle, start_hidden)?;
+            // запуск вместе с Windows — сразу в трей: главное окно появится, когда его откроют
+            if !start_hidden {
+                main_window::create(&handle, false)?;
+            }
+            create_windows(&handle)?;
             sync_autostart(&handle);
             watch_mic(handle.clone());
             power::start(&handle);
@@ -1928,6 +1900,7 @@ pub fn run() {
             frontend_log,
             quit_app,
             update::check_update,
+            update::pending_update,
             update::install_update,
             update::take_whats_new,
             widgets::mixer_state,
@@ -1942,14 +1915,26 @@ pub fn run() {
             widgets::set_mic_mute,
             widgets::system_load,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("не удалось запустить Clipback")
-        .run(|app, e| {
-            if let tauri::RunEvent::Exit = e {
-                // корректно останавливаем захват; то, что ждало «Вернуть», — в корзину
-                let _ = stop_for_exit(app);
-                st(app).trash.finalize_all();
-                log("выход");
-            }
-        });
+        .run(on_run_event);
+}
+
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+fn on_run_event(app: &AppHandle, e: tauri::RunEvent) {
+    match e {
+        // закрылось последнее окно (главное уничтожают, пока оно в трее) — программа живёт дальше;
+        // настоящий выход всегда просят через `app.exit`, у него есть код
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        tauri::RunEvent::Exit => {
+            // корректно останавливаем захват; то, что ждало «Вернуть», — в корзину
+            let _ = stop_for_exit(app);
+            st(app).trash.finalize_all();
+            log("выход");
+        }
+        _ => {}
+    }
 }

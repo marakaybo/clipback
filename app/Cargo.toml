@@ -5,6 +5,10 @@ edition = "2021"
 description = "Clipback — запись последних минут экрана"
 license = "GPL-3.0-or-later"
 
+[features]
+# Проверка настоящих (спрятанных) окон: cargo test --features window-test --lib main_window_lifecycle
+window-test = []
+
 [lib]
 name = "clipback_app"
 crate-type = ["rlib"]
