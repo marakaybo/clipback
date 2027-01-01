@@ -5,12 +5,14 @@
 //!   cargo test --release --test encoder_close -- --ignored --nocapture cancelled
 //!
 //! Падает не каждый раз, поэтому число процессов и повторов можно поднять:
-//! `CLIPBACK_CLOSE_PROCS`, `CLIPBACK_CLOSE_ROUNDS`; `CLIPBACK_CLOSE_LOAD=0` — без нагрузки на видеокарту.
+//! `CLIPBACK_CLOSE_PROCS`, `CLIPBACK_CLOSE_ROUNDS`; `CLIPBACK_CLOSE_LOAD=0` — без нагрузки на видеокарту;
+//! `CLIPBACK_CLOSE_ONLY=dropped|finished|export|whole|recorder` — только один случай
+//! (`recorder` запускает настоящий захват экрана, поэтому идёт лишь по прямой просьбе).
 
 use clipback_core::convert::Converter;
 use clipback_core::encoder::{Encoder, EncoderSettings, Packet};
 use clipback_core::media::{transcode, Quality};
-use clipback_core::mux;
+use clipback_core::{mux, Config, Recorder};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +30,7 @@ const H: u32 = 1440;
 const FPS: u32 = 60;
 const FRAME: i64 = 10_000_000 / FPS as i64;
 /// Сколько дочерних процессов работает сразу (у NVENC есть предел одновременных сеансов).
-const AT_ONCE: usize = 3;
+const AT_ONCE: usize = 2;
 
 fn device() -> (ID3D11Device, ID3D11DeviceContext) {
     use windows::core::Interface;
@@ -146,57 +148,131 @@ fn number(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Напечатать, где упал дочерний процесс: адрес и модули на стеке. Без окна и отчёта Windows.
+mod fault {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        next: *mut c_void,
+        addr: *mut c_void,
+        count: u32,
+        info: [usize; 15],
+    }
+    #[repr(C)]
+    struct Pointers {
+        record: *const Record,
+        context: *mut c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+        fn AddVectoredExceptionHandler(first: u32, f: extern "system" fn(*const Pointers) -> i32) -> *mut c_void;
+        fn RtlCaptureStackBackTrace(skip: u32, count: u32, out: *mut *mut c_void, hash: *mut u32) -> u16;
+        fn GetModuleHandleExW(flags: u32, addr: *const c_void, module: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, len: u32) -> u32;
+    }
+
+    extern "system" fn report(p: *const Pointers) -> i32 {
+        unsafe {
+            let r = &*(*p).record;
+            if r.code == 0xC000_0005 {
+                let mut stack = [std::ptr::null_mut(); 40];
+                let n = RtlCaptureStackBackTrace(0, 40, stack.as_mut_ptr(), std::ptr::null_mut()) as usize;
+                let mut names: Vec<String> = Vec::new();
+                for a in &stack[..n] {
+                    let (mut m, mut name) = (std::ptr::null_mut(), [0u16; 260]);
+                    // 6 — найти модуль по адресу, не меняя счётчик ссылок
+                    let name = if GetModuleHandleExW(6, *a, &mut m) == 0 {
+                        "?".to_string()
+                    } else {
+                        let len = GetModuleFileNameW(m, name.as_mut_ptr(), 260) as usize;
+                        String::from_utf16_lossy(&name[..len]).rsplit('\\').next().unwrap_or("?").to_string()
+                    };
+                    if names.last() != Some(&name) {
+                        names.push(name);
+                    }
+                }
+                println!("FAULT {}@{:#x} {}", if r.info[0] == 1 { "write" } else { "read" }, r.info[1], names.join("<"));
+            }
+        }
+        0
+    }
+
+    pub fn watch() {
+        unsafe {
+            SetErrorMode(0x0001 | 0x0002);
+            AddVectoredExceptionHandler(1, report);
+        }
+    }
+}
+
 /// Тело дочернего процесса; сам по себе (без `CLIPBACK_CLOSE_CLIP`) ничего не делает.
 #[test]
 #[ignore]
 fn child() {
     let Ok(clip) = std::env::var("CLIPBACK_CLOSE_CLIP") else { return };
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetErrorMode(mode: u32) -> u32;
-    }
-    // падение здесь ожидаемо: без окна и отчёта Windows
-    unsafe { SetErrorMode(0x0001 | 0x0002) };
+    fault::watch();
 
     let clip = PathBuf::from(clip);
     let dst = clip.with_extension(format!("{}.mp4", std::process::id()));
-    let rounds = number("CLIPBACK_CLOSE_ROUNDS", 20);
+    let rounds = number("CLIPBACK_CLOSE_ROUNDS", 6);
     let stop = Arc::new(AtomicBool::new(false));
     let load = (number("CLIPBACK_CLOSE_LOAD", 1) != 0).then(|| {
         let stop = stop.clone();
         std::thread::spawn(move || load_gpu(stop))
     });
-    let mut worst = Duration::ZERO;
+    let only = std::env::var("CLIPBACK_CLOSE_ONLY").unwrap_or_default();
+    let wanted = |case: &str| only == case || (only.is_empty() && case != "recorder");
+    let mut spent = Vec::new();
     for n in 0..rounds {
         // сам кодировщик: бросаем на разном числе кадров, в том числе без единого
-        worst = worst.max(encode(n % 14, false).1);
-        // и настоящий путь отменённого экспорта — вместе с декодером и чтением файла
-        let cancel = AtomicBool::new(false);
-        let mut calls = 0;
-        let r = transcode(
-            &clip,
-            &dst,
-            0.0,
-            10.0,
-            None,
-            None,
-            &Quality { max_height: 1080, bits_per_pixel: 0.0, fixed_bitrate: Some(8_000_000) },
-            &mut |_| {
-                calls += 1;
-                if calls > n % 9 {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
-            &cancel,
-        );
-        assert!(r.is_err(), "отмена не сработала");
+        if wanted("dropped") {
+            spent.push(encode(n % 14, false).1);
+        }
+        // закончил как положено и сразу закрыт
+        if wanted("finished") {
+            spent.push(encode(1 + n % 14, true).1);
+        }
+        // настоящий экспорт — вместе с декодером и чтением файла: отменённый и доведённый до конца
+        if wanted("export") {
+            assert!(export(&clip, &dst, Some(n % 9)).is_err(), "отмена не сработала");
+        }
+        if wanted("whole") {
+            export(&clip, &dst, None).unwrap();
+        }
+        // остановка записи (и сразу новый запуск, как при смене настроек); на диск ничего не пишется
+        if wanted("recorder") {
+            let cfg = Config { buffer_secs: 3, out_dir: std::env::temp_dir(), ..Config::default() };
+            let (rec, _) = Recorder::start(cfg).unwrap();
+            std::thread::sleep(Duration::from_millis(400 + n as u64 % 10 * 7));
+            let t = Instant::now();
+            drop(rec);
+            spent.push(t.elapsed());
+        }
     }
     stop.store(true, Ordering::Relaxed);
     if let Some(t) = load {
         t.join().unwrap();
     }
     let _ = std::fs::remove_file(&dst);
-    println!("CLOSE_WORST_MS {}", worst.as_millis());
+    let ms: Vec<String> = spent.iter().map(|d| d.as_millis().to_string()).collect();
+    println!("CLOSE_MS {}", ms.join(" "));
+}
+
+/// Перекодировать клип целиком или отменить после `cancel_after` кадров.
+fn export(clip: &Path, dst: &Path, cancel_after: Option<usize>) -> anyhow::Result<()> {
+    let cancel = AtomicBool::new(false);
+    let mut frames = 0;
+    let q = Quality { max_height: 1080, bits_per_pixel: 0.0, fixed_bitrate: Some(8_000_000) };
+    let mut progress = |_| {
+        frames += 1;
+        if cancel_after.is_some_and(|n| frames > n) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    transcode(clip, dst, 0.0, 10.0, None, None, &q, &mut progress, &cancel).map(|_| ())
 }
 
 fn spawn(clip: &Path) -> Child {
@@ -217,7 +293,7 @@ fn cancelled_encoder_does_not_crash() {
     mux::write_av(&clip, &packets, &[], W, H).unwrap();
 
     let procs = number("CLIPBACK_CLOSE_PROCS", 12);
-    let (mut started, mut ok, mut bad, mut worst) = (0, 0, Vec::new(), 0u64);
+    let (mut started, mut ok, mut bad, mut spent) = (0, 0, Vec::new(), Vec::<u64>::new());
     let mut running: Vec<(Child, Instant)> = Vec::new();
     while started < procs || !running.is_empty() {
         while started < procs && running.len() < AT_ONCE {
@@ -239,14 +315,28 @@ fn cancelled_encoder_does_not_crash() {
             if out.status.success() {
                 ok += 1;
                 let text = String::from_utf8_lossy(&out.stdout);
-                let ms = text.split("CLOSE_WORST_MS ").nth(1).and_then(|t| t.split_whitespace().next()?.parse().ok());
-                worst = worst.max(ms.expect("дочерний процесс ничего не проверил"));
+                let line = text.lines().find_map(|l| l.split("CLOSE_MS").nth(1)).expect("дочерний процесс ничего не проверил");
+                spent.extend(line.split_whitespace().filter_map(|n| n.parse::<u64>().ok()));
+            } else if late {
+                bad.push("завис".to_string());
             } else {
-                bad.push(if late { "завис".to_string() } else { format!("{:#x}", out.status.code().unwrap_or(0)) });
+                let text = String::from_utf8_lossy(&out.stdout);
+                let place = text.lines().find_map(|l| l.split("FAULT ").nth(1)).unwrap_or("место неизвестно");
+                bad.push(format!("{:#x} {place}", out.status.code().unwrap_or(0)));
             }
         }
     }
     let _ = std::fs::remove_file(&clip);
-    println!("процессов {procs}: без падения {ok}, упало {} {bad:?}; самое долгое закрытие {worst} мс", bad.len());
-    assert!(bad.is_empty(), "отмена уронила процесс: {bad:?}");
+    spent.sort_unstable();
+    println!(
+        "процессов {procs}: без падения {ok}, упало {}; закрытие: обычно {} мс, самое долгое {} мс ({} замеров)",
+        bad.len(),
+        spent.get(spent.len() / 2).copied().unwrap_or(0),
+        spent.last().copied().unwrap_or(0),
+        spent.len()
+    );
+    let mut places = std::collections::BTreeMap::new();
+    bad.iter().for_each(|b| *places.entry(b).or_insert(0) += 1);
+    places.iter().for_each(|(place, n)| println!("  {n} × {place}"));
+    assert!(bad.is_empty(), "закрытие кодировщика уронило процесс");
 }
