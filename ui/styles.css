@@ -585,7 +585,8 @@ input[type=range]:disabled { opacity: var(--disabled); cursor: default; }
 
 /* ---------- Уведомления ---------- */
 /* в свободной середине верхней строки: ничего не закрывает, длинная причина — в две строки */
-.toasts { flex: 1 1 0; min-width: 0; display: flex; justify-content: center; pointer-events: none; }
+.toasts { flex: 1 1 0; min-width: 0; display: flex; justify-content: center; pointer-events: none; container-type: inline-size; }
+.topbar:has(.toast) #source-label { display: none; } /* сообщению нужно место */
 .toasts .toast {
   pointer-events: auto; width: auto; max-width: 100%; min-width: 0;
   padding: 4px 5px 4px 10px; gap: 8px; border-radius: var(--r); box-shadow: none;
@@ -593,6 +594,12 @@ input[type=range]:disabled { opacity: var(--disabled); cursor: default; }
 .toasts .toast-text { flex-direction: row; align-items: center; gap: 8px; }
 .toasts .toast b { flex: none; }
 .toasts .toast small { line-height: 1.25; }
+/* узкая шапка (оверлей, маленькое окно): заголовок над подробностью, иначе он обрезался до «Микрофон не» */
+@container (max-width: 440px) {
+  .toasts .toast-text { flex-direction: column; align-items: flex-start; gap: 0; }
+  .toasts .toast b, .toasts .toast small { max-width: 100%; line-height: 1.3; }
+  .toasts .toast small { -webkit-line-clamp: 1; word-break: break-all; }
+}
 .toasts .toast .ticon svg { width: 16px; height: 16px; }
 .toast-action { margin-left: auto; flex: none; padding: 4px 10px; border-radius: var(--r); background: var(--s4); color: var(--text); font-weight: 600; font-size: var(--fs-sm); }
 .toast-action:hover { background: var(--accent); color: var(--accent-on); }
