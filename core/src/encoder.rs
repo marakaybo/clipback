@@ -2,11 +2,13 @@
 //! Кадры подаются прямо D3D11-текстурами, в процессор ничего не копируется.
 
 use anyhow::{bail, Context, Result};
+use crate::media::MfScope;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
 
 pub struct Packet {
@@ -24,16 +26,36 @@ pub struct EncoderSettings {
     pub bitrate: u32,
 }
 
+/// Сколько ждать последние кадры в конце файла.
+const FINISH_LIMIT: Duration = Duration::from_secs(10);
+/// Сколько вызывающий ждёт закрытия кодировщика. Обычно это миллисекунды; дольше —
+/// только если завис драйвер, и тогда закрытие продолжается в фоне.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 pub struct Encoder {
+    /// Освобождает `close` и только после того, как кодировщик отдал все кадры.
+    mft: ManuallyDrop<Mft>,
+    pub name: String,
+    need_input: u32,
+    fps: u32,
+    /// Внутри не осталось ни кадров, ни отложенной работы (`finish` прошёл до конца).
+    drained: bool,
+}
+
+/// Сам кодировщик Media Foundation и всё, что должно его пережить.
+struct Mft {
     mft: IMFTransform,
     events: IMFMediaEventGenerator,
     _manager: IMFDXGIDeviceManager,
-    pub name: String,
-    need_input: u32,
     provides_samples: bool,
     out_buf_size: u32,
-    fps: u32,
+    // последним: Media Foundation выключается после кодировщика
+    _mf: MfScope,
 }
+
+// Асинхронный MFT сам работает в потоках пула и рассчитан на вызовы из любого потока (MTA);
+// одновременно из двух потоков мы его не зовём — при закрытии он переезжает целиком.
+unsafe impl Send for Mft {}
 
 /// Absolute frame boundary in Media Foundation's 100 ns units. Rounding the
 /// period before multiplying loses four microseconds per second at 60 fps.
@@ -57,6 +79,7 @@ fn peak_bitrate(mean: u32) -> u32 {
 
 impl Encoder {
     pub fn new(device: &ID3D11Device, s: &EncoderSettings) -> Result<Self> {
+        let mf = MfScope::new()?;
         unsafe {
             let (mft, name) = find_hardware_h264().context("не найден аппаратный кодировщик H.264")?;
 
@@ -122,41 +145,41 @@ impl Encoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
                 != 0;
 
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-
             let events: IMFMediaEventGenerator = mft.cast()?;
-            Ok(Self {
-                mft,
-                events,
-                _manager: manager,
+            // с началом потока у кодировщика появляется работа в фоне — дальше только через `Drop`
+            let enc = Self {
+                mft: ManuallyDrop::new(Mft {
+                    mft,
+                    events,
+                    _manager: manager,
+                    provides_samples,
+                    out_buf_size: info.cbSize.max(s.width * s.height),
+                    _mf: mf,
+                }),
                 name,
                 need_input: 0,
-                provides_samples,
-                out_buf_size: info.cbSize.max(s.width * s.height),
                 fps: s.fps,
-            })
+                drained: false,
+            };
+            enc.mft.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            enc.mft.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(enc)
         }
     }
 
     /// Разобрать накопившиеся события кодировщика, не блокируясь.
     /// Готовые пакеты отдаются в `on_packet`.
     pub fn poll(&mut self, on_packet: &mut dyn FnMut(Packet)) -> Result<()> {
-        loop {
-            let ev = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(ev) => ev,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
-                Err(e) => return Err(e.into()),
-            };
-            let ty = unsafe { ev.GetType()? };
+        while let Some(ty) = self.mft.next_event()? {
             if ty == METransformNeedInput.0 as u32 {
                 self.need_input += 1;
             } else if ty == METransformHaveOutput.0 as u32 {
-                if let Some(p) = self.pull_output()? {
+                if let Some(p) = self.mft.pull_output()? {
                     on_packet(p);
                 }
             }
         }
+        Ok(())
     }
 
     /// Готов ли кодировщик принять ещё один кадр.
@@ -183,7 +206,8 @@ impl Encoder {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(pts)?;
             sample.SetSampleDuration(dur)?;
-            self.mft.ProcessInput(0, &sample, 0)?;
+            self.drained = false;
+            self.mft.mft.ProcessInput(0, &sample, 0)?;
         }
         self.need_input -= 1;
         Ok(())
@@ -191,50 +215,60 @@ impl Encoder {
 
     /// Дождаться, пока кодировщик попросит кадр (готовые пакеты отдаются в `on_packet`).
     pub fn wait_ready(&mut self, on_packet: &mut dyn FnMut(Packet)) -> Result<()> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             self.poll(on_packet)?;
             if self.wants_input() {
                 return Ok(());
             }
-            if std::time::Instant::now() > deadline {
+            if Instant::now() > deadline {
                 bail!("кодировщик перестал отвечать");
             }
-            std::thread::sleep(std::time::Duration::from_micros(300));
+            std::thread::sleep(Duration::from_micros(300));
         }
     }
 
     /// Закончить поток: забрать все оставшиеся кадры.
     pub fn finish(&mut self, on_packet: &mut dyn FnMut(Packet)) -> Result<()> {
+        self.mft.drain(FINISH_LIMIT, on_packet)?;
+        self.drained = true;
+        Ok(())
+    }
+}
+
+impl Mft {
+    /// Вид следующего события кодировщика, если оно уже есть.
+    fn next_event(&self) -> Result<Option<u32>> {
+        match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+            Ok(ev) => Ok(Some(unsafe { ev.GetType()? })),
+            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Попросить кодировщик доделать всё, что в него подано, и дождаться ответа «закончил».
+    fn drain(&self, limit: Duration, on_packet: &mut dyn FnMut(Packet)) -> Result<()> {
         unsafe {
             self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
             self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + limit;
         loop {
-            let ev = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(ev) => ev,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    if std::time::Instant::now() > deadline {
-                        bail!("кодировщик не закончил поток");
+            match self.next_event()? {
+                Some(ty) if ty == METransformHaveOutput.0 as u32 => {
+                    if let Some(p) = self.pull_output()? {
+                        on_packet(p);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
                 }
-                Err(e) => return Err(e.into()),
-            };
-            let ty = unsafe { ev.GetType()? };
-            if ty == METransformHaveOutput.0 as u32 {
-                if let Some(p) = self.pull_output()? {
-                    on_packet(p);
-                }
-            } else if ty == METransformDrainComplete.0 as u32 {
-                return Ok(());
+                Some(ty) if ty == METransformDrainComplete.0 as u32 => return Ok(()),
+                Some(_) => {}
+                None if Instant::now() > deadline => bail!("кодировщик не закончил поток"),
+                None => std::thread::sleep(Duration::from_millis(1)),
             }
         }
     }
 
-    fn pull_output(&mut self) -> Result<Option<Packet>> {
+    fn pull_output(&self) -> Result<Option<Packet>> {
         unsafe {
             let own_sample = if self.provides_samples {
                 None
@@ -282,12 +316,47 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = self.events.cast::<IMFShutdown>().map(|s| s.Shutdown());
+        // SAFETY: `mft` больше никто не тронет — `Encoder` уничтожается
+        let mft = ManuallyDrop::new(unsafe { ManuallyDrop::take(&mut self.mft) });
+        let drained = self.drained;
+        if !within(CLOSE_WAIT, move || close(mft, drained)) {
+            crate::util::log("кодировщик не закрылся за секунду — закрывается в фоне");
         }
     }
+}
+
+/// Закрыть кодировщик. Если в нём остались кадры, сначала даём их доделать: NVENC держит в
+/// очереди пула свою работу, и она заходила в уже удалённую критическую секцию — падал весь
+/// процесс вместе с буфером повтора. Не дождались — оставляем кодировщик в памяти до выхода
+/// из программы: утечка при зависшем драйвере лучше падения.
+fn close(mut mft: ManuallyDrop<Mft>, drained: bool) {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let ready = if drained { Ok(()) } else { mft.drain(FINISH_LIMIT, &mut |_| {}) };
+        match ready {
+            Ok(()) => {
+                let _ = mft.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = mft.events.cast::<IMFShutdown>().map(|s| s.Shutdown());
+                // SAFETY: дальше `mft` не используется
+                ManuallyDrop::drop(&mut mft);
+            }
+            Err(e) => crate::util::log(format!("кодировщик не отдал последние кадры и оставлен в памяти: {e:#}")),
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+}
+
+/// Выполнить `work` в отдельном потоке и ждать не дольше `limit`. `false` — не успела
+/// (продолжает сама по себе) или поток не создался; зависший драйвер так не держит программу.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = move || {
+        work();
+        let _ = tx.send(());
+    };
+    std::thread::Builder::new().name("clipback-encoder-close".into()).spawn(run).is_ok() && rx.recv_timeout(limit).is_ok()
 }
 
 /// Пометить поток как BT.709, ограниченный диапазон — так плееры не исказят цвета.
@@ -339,3 +408,7 @@ unsafe fn find_hardware_h264() -> Result<(IMFTransform, String)> {
     }
     Err(last_err.map(Into::into).unwrap_or_else(|| anyhow::anyhow!("кодировщик не запустился")))
 }
+
+#[cfg(test)]
+#[path = "tests/encoder.rs"]
+mod tests;
