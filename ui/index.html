@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="widgets.css">
   <link rel="stylesheet" href="montage.css">
   <script>
-    // режим задаёт приложение: window | overlay | toast; в обычном браузере — демо
+    // режим задаёт приложение: window | overlay; в обычном браузере — демо
     document.documentElement.dataset.mode = window.__CLIPBACK_MODE__ || "browser";
     // в демо оверлей сразу открыт; в приложении он проявляется по Alt+Z
     if (!window.__CLIPBACK_MODE__) document.documentElement.classList.add("overlay-open");
@@ -18,14 +18,6 @@
   <!-- Демо в браузере: имитация игры под оверлеем -->
   <canvas id="game-bg"></canvas>
   <div class="game-hint" id="game-hint">Нажмите <kbd>Alt</kbd>+<kbd>Z</kbd>, чтобы открыть оверлей</div>
-
-  <!-- Окно-уведомление (режим toast) -->
-  <div class="toast-root" id="toast-root">
-    <div class="toast solo" id="toast-solo">
-      <div class="ticon" id="toast-solo-icon"></div>
-      <div class="toast-text"><b id="toast-solo-title"></b><small id="toast-solo-sub"></small></div>
-    </div>
-  </div>
 
   <div class="backdrop" id="backdrop"></div>
 

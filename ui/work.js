@@ -115,7 +115,7 @@
         if (!job || !job.shown) return hide(), false;
         Object.assign(job, { finished: true, sub: subText, path, tip });
         render();
-        hideT = setTimeout(fade, 4500);
+        hideT = setTimeout(fade, 7000); // хватает, чтобы дотянуться до «Копировать»
         return true;
       },
       /// Ошибка или отмена — слой просто убирается (о причине скажет уведомление).

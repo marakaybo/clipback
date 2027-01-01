@@ -2,7 +2,7 @@
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const MODE = document.documentElement.dataset.mode; // window | overlay | toast | browser
+const MODE = document.documentElement.dataset.mode; // window | overlay | browser
 
 // ---------- утилиты ----------
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -96,22 +96,7 @@ const ICONS = {
 };
 const svg = (name) => `<svg viewBox="0 0 24 24">${ICONS[name] || ICONS.info}</svg>`;
 
-// ---------- окно-уведомление ----------
-if (MODE === "toast") {
-  const el = $("#toast-solo");
-  api.on("toast", (p) => {
-    $("#toast-solo-title").textContent = p.title;
-    $("#toast-solo-sub").textContent = p.sub;
-    $("#toast-solo-icon").innerHTML = svg(p.icon);
-    el.classList.toggle("is-error", p.icon === "error");
-    el.classList.remove("show");
-    void el.offsetWidth; // перезапуск анимации
-    el.classList.add("show");
-    requestAnimationFrame(() => requestAnimationFrame(() => api.call("window_painted").catch(() => {})));
-  });
-} else {
-  main();
-}
+main();
 
 function main() {
   // ---------- состояние ----------
@@ -425,13 +410,19 @@ function main() {
     renderClipList();
   };
 
+  /// Пометка клипа сменилась. Список, который читают прямо сейчас, её ещё не знает — пусть прочтут снова;
+  /// а если он уже успел прийти, клип в нём — другой объект.
+  function mark(c, patch) {
+    if (listing) listing.again = true;
+    for (const x of [c, S.clip, S.clips.find((y) => y.path === c.path)]) if (x && x.path === c.path) Object.assign(x, patch);
+  }
+
   async function toggleFavorite(c) {
     if (!c) return;
     const on = !c.favorite;
     try {
       await api.call("set_favorite", { path: c.path, on });
-      c.favorite = on;
-      if (S.clip && S.clip.path === c.path) S.clip.favorite = on;
+      mark(c, { favorite: on });
       renderClipList();
       renderFav();
     } catch (e) {
@@ -475,11 +466,10 @@ function main() {
     try {
       for (const c of cs) {
         await api.call("set_hidden", { path: c.path, on });
-        c.hidden = on;
+        mark(c, { hidden: on });
         const cv = listThumbs.get(thumbKey(c));
         if (on) savedThumbs.forbid(c);
         else if (savedThumbs.allow(c) && cv) savedThumbs.put(c, cv);
-        if (S.clip && S.clip.path === c.path) S.clip.hidden = on;
       }
       if (on) S.unveiled = null;
       renderClipList();
@@ -2929,6 +2919,9 @@ function main() {
     if (visible) winShown();
   }
   window.addEventListener("focus", checkShown);
+  // Окно в трее закроется совсем, если ответить «нет». Границы и монтаж страница помнит сама,
+  // а вот правки скриншота и начатое сохранение пропали бы.
+  window.__CLIPBACK_BUSY__ = () => S.busy || upd.state === "loading" || $("#app").classList.contains("busy-work") || window.ImageEditor.dirty();
   api.on("clip-saved", (path) => {
     if (MODE === "browser") toast("Повтор сохранён", "", "replay");
     S.pendingSelect = path;
