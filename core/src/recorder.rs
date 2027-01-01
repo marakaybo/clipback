@@ -361,7 +361,9 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     // запись идёт в отдельном потоке — захват не прерывается; при остановке
                     // (выход из программы) поток дожидаемся, иначе клип остался бы `.part`
                     finishing.0.retain(|t| !t.is_finished());
-                    let t = std::thread::spawn(move || {
+                    let failed = events.clone();
+                    let t = std::thread::Builder::new().name("clipback-save".into()).spawn(move || {
+                        lower_priority();
                         let staged = prepare.is_some();
                         let dir = match prepare {
                             Some(prepare) => match prepare() {
@@ -399,7 +401,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                             Err(e) => ev.send(Event::SaveFailed { message: format!("{e:#}") }),
                         };
                     });
-                    finishing.0.push(t);
+                    match t {
+                        Ok(t) => finishing.0.push(t),
+                        Err(e) => {
+                            let _ = failed.send(Event::SaveFailed { message: format!("поток сохранения не запустился: {e}") });
+                        }
+                    }
                 }
             }
         }
@@ -610,6 +617,16 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             encoded_at_status = encoded;
             last_status = Instant::now();
         }
+    }
+}
+
+/// Сохранение повтора уступает процессор игре: клип допишется на доли секунды позже,
+/// зато нажатие клавиши посреди боя не отнимет у неё время. Фоновый режим не нужен —
+/// он замедлил бы и диск.
+fn lower_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        crate::util::log(format!("приоритет сохранения не понизился: {e}"));
     }
 }
 

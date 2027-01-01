@@ -780,14 +780,44 @@ impl Default for Diag {
     }
 }
 
-/// Метка времени первого кадра куска (100 нс, QPC). Бывает, что её нет (захват приложения)
-/// или драйвер присылает ерунду — тогда считаем от момента, когда кусок до нас дошёл.
-pub fn sane_time(qpc: i64, frames: u32, rate: u32, now: i64) -> i64 {
-    let est = now - frames as i64 * 10_000_000 / rate.max(1) as i64;
-    if qpc <= 0 || qpc > now + 500_000 || qpc < now - 30_000_000 {
-        est
-    } else {
+/// Как часто забираем звук системы и микрофона. Буфер устройства — секунда, метки времени
+/// ставит само устройство, поэтому частый опрос ничего не даёт, только будит потоки
+/// (раньше было 5 мс — 200 пробуждений в секунду на каждый источник).
+const POLL: Duration = Duration::from_millis(20);
+
+/// Метка времени похожа на правду? Бывает, что её нет (захват приложения) или драйвер
+/// присылает ерунду.
+fn time_ok(qpc: i64, now: i64) -> bool {
+    qpc > 0 && qpc <= now + 500_000 && qpc >= now - 30_000_000
+}
+
+/// Метка времени первого кадра куска (100 нс, QPC). Если она негодная, считаем от момента,
+/// когда кусок до нас дошёл; `queued` — сколько кадров устройства ждёт в очереди за ним:
+/// за один опрос приходит несколько кусков, и без этого все получили бы одно время.
+pub fn sane_time(qpc: i64, frames: u32, queued: u32, rate: u32, now: i64) -> i64 {
+    if time_ok(qpc, now) {
         qpc
+    } else {
+        now - (frames as i64 + queued as i64) * 10_000_000 / rate.max(1) as i64
+    }
+}
+
+/// Отправить звук одного опроса. Куски, идущие вплотную, склеиваем: поток сведения
+/// просыпается на каждый отправленный кусок.
+fn send_placed(index: usize, out: &Sender<Chunk>, placed: &mut Vec<(i64, Vec<f32>)>) {
+    let mut cur: Option<(i64, Vec<f32>)> = None;
+    for (pos, samples) in placed.drain(..) {
+        match &mut cur {
+            Some((start, buf)) if *start + buf.len() as i64 / 2 == pos => buf.extend(samples),
+            _ => {
+                if let Some((pos, samples)) = cur.replace((pos, samples)) {
+                    let _ = out.send(Chunk { source: index, pos, samples });
+                }
+            }
+        }
+    }
+    if let Some((pos, samples)) = cur {
+        let _ = out.send(Chunk { source: index, pos, samples });
     }
 }
 
@@ -869,16 +899,14 @@ fn run_source(
                     rs.set_correction(placer.correction());
                     rs.process(&frames_buf, &mut samples);
                     let now = qpc_now();
-                    let qpc = sane_time(qpc as i64, frames, o.rate, now);
+                    let queued = if time_ok(qpc as i64, now) { 0 } else { o.client.GetCurrentPadding().unwrap_or(0) };
+                    let qpc = sane_time(qpc as i64, frames, queued, o.rate, now);
                     let end = pos_of(qpc + frames as i64 * 10_000_000 / o.rate as i64, t0);
                     let now_lag = pos_of(now, t0) - end;
                     lag = Some(lag.map_or(now_lag, |l| l + (now_lag - l) / 20));
-                    placed.clear();
                     placer.place(pos_of(qpc, t0), samples, &mut placed);
-                    for (pos, samples) in placed.drain(..) {
-                        let _ = out.send(Chunk { source: index, pos, samples });
-                    }
                 }
+                send_placed(index, out, &mut placed);
                 // тишину дописываем, только если устройство и правда давно молчит
                 if !got && last_packet.elapsed() > Duration::from_millis(250) {
                     fill_silence(index, t0, out, placer, lag.unwrap_or(0).clamp(0, RATE as i64 / 2));
@@ -890,7 +918,7 @@ fn run_source(
                         Some(ev) => {
                             WaitForSingleObject(ev, 50);
                         }
-                        None => std::thread::sleep(Duration::from_millis(5)),
+                        None => std::thread::sleep(POLL),
                     }
                 }
                 if is_mic && last_packet.elapsed() > MIC_STALL {
@@ -933,6 +961,7 @@ fn run_source(
             }
             Ok(())
         })();
+        send_placed(index, out, &mut placed); // ошибка посреди опроса: что успели забрать, не теряем
         let _ = o.client.Stop();
         if let Some(ev) = o.event {
             let _ = windows::Win32::Foundation::CloseHandle(ev);
