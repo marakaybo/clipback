@@ -469,6 +469,9 @@ function main() {
       for (const c of cs) {
         await api.call("set_hidden", { path: c.path, on });
         c.hidden = on;
+        const cv = listThumbs.get(thumbKey(c));
+        if (on) savedThumbs.forbid(c);
+        else if (savedThumbs.allow(c) && cv) savedThumbs.put(c, cv);
         if (S.clip && S.clip.path === c.path) S.clip.hidden = on;
       }
       if (on) S.unveiled = null;
@@ -552,6 +555,7 @@ function main() {
     S.clips = list;
     const keys = new Set(list.map(thumbKey));
     for (const k of listThumbs.keys()) if (!keys.has(k)) listThumbs.delete(k);
+    savedThumbs.sync(list);
     // список мог измениться (удалили, обрезали, сохранили) — перестраиваем его всегда;
     // готовые превью встают на место из памяти, без мигания
     renderClipList();
@@ -612,6 +616,7 @@ function main() {
   // при перестройке списка они встают на место сразу, без мигания и повторной загрузки
   const listThumbs = new Map();
   const thumbKey = (c) => `${c.path}|${c.modified}`;
+  const savedThumbs = window.ThumbStore.create(thumbKey);
 
   /// Выбор клипа: только подсветка, список не перестраивается.
   function markActiveClip() {
@@ -830,32 +835,56 @@ function main() {
     api.call("start_drag", { path, iconPngBase64: icon }).catch((err) => toast("Не получилось перетащить", String(err), "error"));
   }
 
-  function fillListThumb(el) {
+  const LIST_W = 176, LIST_H = 99;
+  const filling = new Set(); // превью уже готовится — второй раз не просим
+  async function fillListThumb(el) {
     const c = S.clips.find((x) => x.path === el.dataset.path);
-    const th = el.querySelector(".thumb");
-    if (!c || !th || th.querySelector("canvas, img")) return;
-    if (c.demo) {
-      const cv = document.createElement("canvas");
-      cv.width = 176; cv.height = 99;
-      api.drawDemo(cv.getContext("2d"), 176, 99, c.kind === "shot" ? 10 : Math.max(0, c.duration - 3), c, false);
-      listThumbs.set(thumbKey(c), cv);
-      th.prepend(cv);
-    } else if (c.kind === "shot") {
-      const img = new Image();
-      img.src = api.fileUrl(c.path);
-      img.loading = "lazy";
-      listThumbs.set(thumbKey(c), img);
-      th.prepend(img);
-    } else if (!c.broken) {
-      thumbs.get(c, Math.max(0, c.duration - 2), 176, 99, "list").then((cv) => {
+    if (!c || c.broken || el.querySelector(".thumb canvas")) return;
+    const key = thumbKey(c);
+    if (filling.has(key)) return;
+    filling.add(key);
+    try {
+      let cv = listThumbs.get(key) || (c.demo ? demoThumb(c) : await savedThumbs.get(c, LIST_W, LIST_H));
+      if (!cv) {
+        cv = await (c.kind === "shot" ? shotThumb(c) : thumbs.get(c, Math.max(0, c.duration - 2), LIST_W, LIST_H, "list"));
         if (!cv) return;
-        listThumbs.set(thumbKey(c), cv);
-        // список могли перестроить, пока кадр рисовался, — кладём в актуальную карточку
-        const now = [...$$("#clip-list .clip")].find((x) => x.dataset.path === c.path);
-        const box = now && now.querySelector(".thumb");
-        if (box && !box.querySelector("canvas, img")) box.prepend(cv);
-      });
+        savedThumbs.put(c, cv);
+      }
+      listThumbs.set(key, cv);
+      // список могли перестроить, пока кадр рисовался, — кладём в актуальную карточку
+      const now = $$("#clip-list .clip").find((x) => x.dataset.path === c.path);
+      const box = now && now.querySelector(".thumb");
+      if (box && !box.querySelector("canvas")) box.prepend(cv);
+    } finally {
+      filling.delete(key);
     }
+  }
+  function demoThumb(c) {
+    const cv = document.createElement("canvas");
+    cv.width = LIST_W; cv.height = LIST_H;
+    api.drawDemo(cv.getContext("2d"), LIST_W, LIST_H, c.kind === "shot" ? 10 : Math.max(0, c.duration - 3), c, false);
+    return cv;
+  }
+  /// Превью скриншота — маленькая копия: сам снимок в памяти занимает 15 МБ. Читаем их по одному.
+  let shotTurn = Promise.resolve();
+  function shotThumb(c) {
+    return (shotTurn = shotTurn.then(async () => {
+      if (winHidden) return null;
+      const im = new Image();
+      im.crossOrigin = "anonymous";
+      im.src = api.fileUrl(c.path);
+      try {
+        await im.decode();
+      } catch {
+        return null;
+      }
+      const cv = document.createElement("canvas");
+      cv.width = LIST_W; cv.height = LIST_H;
+      const k = Math.max(LIST_W / im.naturalWidth, LIST_H / im.naturalHeight);
+      const w = im.naturalWidth * k, h = im.naturalHeight * k;
+      cv.getContext("2d").drawImage(im, (LIST_W - w) / 2, (LIST_H - h) / 2, w, h);
+      return cv;
+    }));
   }
 
   $$("#clip-filter .seg-btn").forEach((b) =>
@@ -920,6 +949,10 @@ function main() {
           const cv = document.createElement("canvas");
           cv.width = job.w; cv.height = job.h;
           cv.getContext("2d").drawImage(v, 0, 0, job.w, job.h);
+          if (job.group === "list") {
+            job.resolve(cv); // превью списка помнит сам список
+            continue;
+          }
           cache.set(job.key, cv);
           while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
           job.resolve(cloneCanvas(cv));
@@ -2139,7 +2172,9 @@ function main() {
       const e = await fileOp("rename_clip", { path: c.path, name });
       thumbs.forget(c.path);
       edits.move(c.path, e);
-      if (listThumbs.has(thumbKey(c))) listThumbs.set(thumbKey(e), listThumbs.get(thumbKey(c)));
+      const cv = listThumbs.get(thumbKey(c));
+      if (cv) listThumbs.set(thumbKey(e), cv);
+      if (cv && !c.hidden && savedThumbs.allow(e)) savedThumbs.put(e, cv);
       // тот же клип под новым именем: отрезок, монтаж и место остаются
       if (S.clip === c) {
         if (S.unveiled === c.path) S.unveiled = e.path;
