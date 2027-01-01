@@ -1426,7 +1426,10 @@ fn start_drag(app: AppHandle, window: tauri::Window, path: String, icon_png_base
                 if from_overlay {
                     match a2.get_webview_window("overlay") {
                         // бросили — оверлей так и остаётся спрятанным
-                        Some(w) if dropped => set_page_visible(&w, false),
+                        Some(w) if dropped => {
+                            set_page_visible(&w, false);
+                            let _ = a2.emit_to("overlay", "overlay-hidden", ());
+                        }
                         _ => toggle_overlay(&a2),
                     }
                 }
@@ -1550,8 +1553,13 @@ fn set_settings(app: AppHandle, settings: Settings) -> Res<Settings> {
             log(format!("автозапуск: {e}"));
         }
     }
-    let recording = lock(&app).recorder.is_some();
-    if recording && old.capture_changed(&new) {
+    let (recording, starting) = {
+        let i = lock(&app);
+        (i.recorder.is_some(), i.starting)
+    };
+    // захват ещё запускается со старыми настройками и команд не принимает — запускаем заново
+    let live = |s: &Settings| (s.buffer_minutes, s.mic_gain, s.mic_agc);
+    if (recording || starting) && old.capture_changed(&new) || starting && live(&old) != live(&new) {
         restart_recording(&app);
     } else if let Some(r) = &lock(&app).recorder {
         if old.buffer_minutes != new.buffer_minutes {
@@ -1646,9 +1654,11 @@ fn watch_mic(app: AppHandle) {
         let mut privacy_warned = false;
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            let (recording, mic_on, device) = {
+            // `used` — что пишется на самом деле: выбранный мог получить новый номер или пропасть
+            let (recording, mic_on, device, used) = {
                 let i = lock(&app);
-                (i.recorder.is_some(), i.settings.mic, i.settings.mic_device.clone())
+                let used = i.mic.now().and_then(|m| m.name.clone());
+                (i.recorder.is_some(), i.settings.mic, i.settings.mic_device.clone(), used)
             };
             if recording && mic_on && !privacy_warned && winutil::mic_blocked_by_privacy() {
                 privacy_warned = true;
@@ -1677,8 +1687,13 @@ fn watch_mic(app: AppHandle) {
             }
             let peak = clipback_core::audio::list_mics()
                 .ok()
-                .and_then(|l| l.into_iter().find(|d| device.as_ref().map_or(d.is_default, |id| &d.id == id)))
-                .map_or(0.0, |d| d.peak);
+                .and_then(|l| {
+                    l.iter()
+                        .find(|d| device.as_ref().map_or(d.is_default, |id| &d.id == id))
+                        .or_else(|| l.iter().find(|d| used.as_ref() == Some(&d.name)))
+                        .map(|d| d.peak)
+                })
+                .unwrap_or(0.0);
             if peak > 0.05 {
                 heard += 1;
             }
@@ -1807,6 +1822,7 @@ pub fn run() {
     }
     update::finish_previous(&args);
     let start_hidden = args.iter().any(|a| a == "--minimized");
+    main_window::STARTING.store(!start_hidden, Ordering::SeqCst);
 
     tauri::Builder::default()
         // второй запуск просто показывает уже открытое окно
@@ -1821,11 +1837,15 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
-        // главное окно открывается там же и того же размера, что в прошлый раз
+        // главное окно открывается там же и того же размера, что в прошлый раз. Полный экран не
+        // запоминаем: страница открывается в обычном виде, и окно осталось бы без заголовка
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 .with_denylist(&["overlay"])
-                .with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE)
+                .with_state_flags({
+                    use tauri_plugin_window_state::StateFlags;
+                    StateFlags::all() & !StateFlags::VISIBLE & !StateFlags::FULLSCREEN
+                })
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1854,6 +1874,7 @@ pub fn run() {
             // запуск вместе с Windows — сразу в трей: главное окно появится, когда его откроют
             if !start_hidden {
                 main_window::create(&handle, false)?;
+                main_window::STARTING.store(false, Ordering::SeqCst);
             }
             create_overlay(&handle)?;
             sync_autostart(&handle);

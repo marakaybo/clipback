@@ -1074,7 +1074,7 @@ function main() {
   }
   /// Окно показали: тот же клип на том же месте.
   function unparkMedia() {
-    if (!parked) return;
+    if (!parked || winHidden) return; // спрятали раньше, чем прочитался список, — вернёмся при показе
     parked = false;
     const c = S.clip;
     if (!c || c.broken) return;
@@ -1713,6 +1713,7 @@ function main() {
     medium: { maxH: 1080, bpp: 0.05, name: "Среднее" },
     low: { maxH: 720, bpp: 0.045, name: "Низкое" },
   };
+  S.mixdown = localStorageGet("clipback.mixdown") === "1";
   S.exportQuality = localStorageGet("clipback.exportQuality") || "original";
   if (S.exportQuality !== "original" && S.exportQuality !== "discord" && !QUALITY[S.exportQuality]) S.exportQuality = "original";
   // лимит «под размер» — как в ядре (media::Quality::for_size)
@@ -1757,7 +1758,11 @@ function main() {
     showHint($("#sound-export-result"), n ? "" : summary);
   }
   for (const button of $$("#sound-export-mode button")) {
-    button.onclick = () => { S.mixdown = button.dataset.mode === "mix"; updateExport(); };
+    button.onclick = () => {
+      S.mixdown = button.dataset.mode === "mix";
+      localStorageSet("clipback.mixdown", S.mixdown ? "1" : "");
+      updateExport();
+    };
   }
 
   function qualityOut(c, q) {
@@ -2623,8 +2628,13 @@ function main() {
     const mics = S.mics || [];
     if (!s) return null;
     if (!s.micDevice) return mics.find((m) => m.isDefault) || null;
-    // Windows могла дать микрофону новый номер — тогда узнаём его по имени, как и ядро
-    return mics.find((m) => m.id === s.micDevice) || mics.find((m) => s.micName && m.name === s.micName) || null;
+    // Windows могла дать микрофону новый номер и дописать к имени «2- » — узнаём его, как и ядро
+    const now = S.state.micState;
+    const plain = (n) => n.trim().replace(/^([^(]*\()\d+- /, "$1");
+    return mics.find((m) => m.id === s.micDevice)
+      || (now && now.state === "ok" && mics.find((m) => m.name === now.name))
+      || (s.micName && mics.find((m) => plain(m.name) === plain(s.micName)))
+      || null;
   }
 
   function renderMicHint() {

@@ -72,3 +72,14 @@ fn periodic_log_lines_come_on_change_and_hourly() {
     assert!(pace.due(false, at(75), HOUR), "снова хорошо");
     assert!(pace.due(false, at(75), Duration::ZERO), "CLIPBACK_DIAG_SECS пишет всё");
 }
+
+#[test]
+fn saves_within_one_second_get_different_names() {
+    let t = || "2027-01-01 12-00-00".to_string();
+    let mut n = FileNames::default();
+    assert_eq!(n.at("Игра", t()), "Игра 2027-01-01 12-00-00");
+    assert_eq!(n.at("Запись", t()), "Запись 2027-01-01 12-00-00");
+    assert_eq!(n.at("Игра", t()), "Игра 2027-01-01 12-00-00 (2)");
+    assert_eq!(n.at("Игра", t()), "Игра 2027-01-01 12-00-00 (3)");
+    assert_eq!(n.at("Игра", "2027-01-01 12-00-01".into()), "Игра 2027-01-01 12-00-01");
+}

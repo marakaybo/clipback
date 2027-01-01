@@ -156,6 +156,32 @@ pub fn unique_path(dir: &std::path::Path, base: &str, ext: &str) -> PathBuf {
     p
 }
 
+/// Имена новых файлов: «Игра 2026-10-15 21-48-03». Два сохранения за одну секунду (весь повтор и
+/// последние 30 секунд) получают разные имена: пока первый файл дописывается, `unique_path` его
+/// не видит, и оба писали бы в один `.part`.
+#[derive(Default)]
+pub struct FileNames {
+    stamp: String,
+    used: Vec<String>,
+}
+
+impl FileNames {
+    pub fn next(&mut self, label: &str) -> String {
+        self.at(label, file_stamp())
+    }
+
+    fn at(&mut self, label: &str, stamp: String) -> String {
+        if self.stamp != stamp {
+            self.stamp = stamp;
+            self.used.clear();
+        }
+        let base = format!("{label} {}", self.stamp);
+        let n = self.used.iter().filter(|u| **u == base).count() + 1;
+        self.used.push(base.clone());
+        if n > 1 { format!("{base} ({n})") } else { base }
+    }
+}
+
 /// Папка для нового клипа: своя для каждой игры (как у NVIDIA), если `per_game` и игра известна.
 pub fn clip_dir(out: &std::path::Path, game: Option<&str>, per_game: bool) -> PathBuf {
     let name: String = game

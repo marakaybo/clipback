@@ -22,6 +22,9 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 /// Окно строит один поток за раз (двойной щелчок по трею, пока страница загружается).
 static BUILD: Mutex<()> = Mutex::new(());
 static JOBS: AtomicUsize = AtomicUsize::new(0);
+/// Программа запускается и уже строит видимое окно. Вторая копия (двойной щелчок по ярлыку) просит
+/// показать его прямо посреди постройки — без этого флага построилось бы второе.
+pub static STARTING: AtomicBool = AtomicBool::new(false);
 
 /// Долгая работа из окна (экспорт, монтаж, диалог, загрузка обновления): пока она идёт,
 /// окно не уничтожают — в нём ход работы и её результат.
@@ -85,6 +88,9 @@ fn parse_busy(json: &str) -> Option<bool> {
 pub fn show(app: &AppHandle) {
     SEQ.fetch_add(1, Ordering::SeqCst);
     if !CLOSING.load(Ordering::SeqCst) && show_existing(app) {
+        return;
+    }
+    if STARTING.load(Ordering::SeqCst) {
         return;
     }
     // строить окно из обработчика события нельзя: WebView2 ждёт главный поток, а он — нас

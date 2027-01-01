@@ -466,7 +466,7 @@ fn mixer_loop(mut lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, live
     let mut agcs: Vec<Option<Agc>> = lay.sources.iter().map(|s| s.agc.then(Agc::new)).collect();
     // «Всё вместе» (система + микрофон): голос выравнивается по игре
     let mut voice: Vec<Option<crate::voicemix::VoiceMix>> = lay.tracks.iter().map(|t| (t.sources.len() == 2).then(crate::voicemix::VoiceMix::new)).collect();
-    let mut gain = live_gain.get();
+    let mut gain = None; // первый проход применит громкость: пока шёл запуск, её могли сменить
     let mut packets = Vec::new();
     // сводка: какой звук на самом деле ушёл в каждую дорожку файла (первая — через 5 минут, дальше раз в час)
     let mut report_at = Instant::now();
@@ -482,9 +482,9 @@ fn mixer_loop(mut lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, live
             break;
         }
         let now_gain = live_gain.get();
-        if now_gain != gain {
-            gain = now_gain;
-            apply_mic_gain(&mut lay.sources, &mut agcs, gain);
+        if gain != Some(now_gain) {
+            gain = Some(now_gain);
+            apply_mic_gain(&mut lay.sources, &mut agcs, now_gain);
             set_level_gains(&lay.sources);
         }
         // звук приходит без ожидания; таймаут — только когда все источники молчат

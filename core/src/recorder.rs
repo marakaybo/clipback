@@ -255,7 +255,10 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     // One QPC epoch for WASAPI packets, DXGI presents and output deadlines.
     let t0 = crate::audio::qpc_now();
     let (atx, arx) = mpsc::channel();
-    let mic = MicLink { name: cfg.mic_name.clone(), notify: Some(mic_events(events.clone())) };
+    // состояние микрофона ждёт в своём канале, пока не ушло `Started`: звук запускается раньше,
+    // а `Recorder::start` считает ответом первое же событие
+    let (mic_tx, mic_rx) = mpsc::channel();
+    let mic = MicLink { name: cfg.mic_name.clone(), notify: Some(mic_events(mic_tx)) };
     let mut audio_cfg = cfg.audio.clone();
     let (mut hub, audio_error) = match mixer::start(&audio_cfg, mic.clone(), t0, atx.clone()) {
         Ok(h) => (h, None),
@@ -311,8 +314,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     // (объявлены в таком порядке, чтобы при выходе сначала закрылась текущая запись)
     let mut finishing = Finishing::default();
     let mut live: Option<LiveRec> = None;
+    let mut file_names = crate::util::FileNames::default();
 
     loop {
+        while let Ok(e) = mic_rx.try_recv() {
+            let _ = events.send(e);
+        }
         // команды
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -324,7 +331,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                 }
                 Command::StartRecord { label, dir } => {
                     if live.is_none() {
-                        let base = format!("{} {}", label.as_deref().unwrap_or("Запись"), crate::util::file_stamp());
+                        let base = file_names.next(label.as_deref().unwrap_or("Запись"));
                         let dir = dir.unwrap_or_else(|| cfg.out_dir.clone());
                         let _ = std::fs::create_dir_all(&dir);
                         let path = crate::util::unique_path(&dir, &base, "mp4");
@@ -372,7 +379,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     let snap = ring.snapshot_all(seconds);
                     let silence = silence.clone();
                     let names = track_list.clone();
-                    let base = format!("{} {}", label.as_deref().unwrap_or("Clipback"), crate::util::file_stamp());
+                    let base = file_names.next(label.as_deref().unwrap_or("Clipback"));
                     let dir = dir.unwrap_or_else(|| cfg.out_dir.clone());
                     let frame_secs = 1.0 / fps as f64;
                     let ev = events.clone();
