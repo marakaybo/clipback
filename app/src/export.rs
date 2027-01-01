@@ -474,15 +474,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Отмена посреди кодирования. До исправления в `core` изредка роняет весь процесс:
-    /// `Encoder::drop` отпускает кодировщик NVIDIA, когда в нём ещё есть кадры, и его отложенный
-    /// вызов попадает в освобождённую память (nvEncMFTH264x → RtlEnterCriticalSection).
-    /// Проверка исправления — несколько десятков запусков подряд.
+    /// Отмена посреди кодирования, обычная и в монтаже. До 0.6 она изредка роняла весь процесс
+    /// (см. `RELEASE_DELAY` в `core/src/encoder.rs`). Отменяем подряд: закрытые кодировщики ещё
+    /// лежат в памяти, и новым это мешать не должно; в конце ждём, пока их освободят.
     #[test]
-    #[ignore = "нужны ffmpeg и аппаратный кодировщик; падает, пока не исправлен core"]
+    #[ignore = "нужны ffmpeg и аппаратный кодировщик"]
     fn cancel_while_encoding() {
         let (dir, src, root) = cut_fixture("cancel");
-        check_cancel(&root, &src, &Cut { pieces: &[(0.0, 3.5)], keep: None, gains: None, quality: Some("low") });
+        for _ in 0..10 {
+            for pieces in [&[(0.0, 3.5)][..], &[(0.0, 1.0), (2.0, 3.0)][..]] {
+                check_cancel(&root, &src, &Cut { pieces, keep: None, gains: None, quality: Some("low") });
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(4));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
