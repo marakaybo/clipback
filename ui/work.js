@@ -37,6 +37,7 @@
       pct.textContent = job.finished ? "" : `${Work.percent(job.f)} %`;
       fill.style.width = `${Work.percent(job.f, job.finished)}%`;
       sub.textContent = job.sub || "";
+      sub.title = job.tip || "";
       sub.hidden = !job.sub;
       cancel.hidden = job.finished || !job.cancel;
       reveal.hidden = copy.hidden = !job.finished || !job.path;
@@ -108,10 +109,11 @@
         render();
       },
       /// Готово. Если слой так и не показался (быстро), вернёт false — хватит уведомления.
-      done(subText, path) {
+      /// tip — подробность в подсказке.
+      done(subText, path, tip) {
         document.getElementById("app").classList.remove("busy-work");
         if (!job || !job.shown) return hide(), false;
-        Object.assign(job, { finished: true, sub: subText, path });
+        Object.assign(job, { finished: true, sub: subText, path, tip });
         render();
         hideT = setTimeout(fade, 4500);
         return true;

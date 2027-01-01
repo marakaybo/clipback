@@ -195,6 +195,8 @@
     open_releases_page: () => { window.open("https://github.com/marakaybo/clipback/releases/latest", "_blank"); },
     save_report: () => new Promise((r) => setTimeout(() => r("C:\Users\Player\Desktop\clipback-report-2026-10-18_12-00-00.zip"), 500)),
     reveal_report: () => {},
+    // ?newver — обновление нашлось, пока окна не было
+    pending_update: () => (location.search.includes("newver") ? { version: "0.4.0", notes: "- Перетаскивание клипа в Discord", portable: true } : null),
     install_update: () => new Promise((r) => {
       let done = 0;
       const t = setInterval(() => {

@@ -210,6 +210,8 @@ html[data-mode="overlay"] .panel, html[data-mode="browser"] .panel { background:
 .seg-btn:hover { color: var(--text); background: var(--hover-soft); }
 .seg-btn.active { background: var(--s4); color: var(--text); }
 .seg-btn:disabled { pointer-events: none; }
+#btn-settings { position: relative; }
+#btn-settings.has-update::after { content: ""; position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .seg.full { display: flex; }
 .seg.full .seg-btn { flex: 1; min-width: 0; padding: 5px 0; }
 
@@ -586,15 +588,15 @@ input[type=range]:focus-visible { outline: 2px solid var(--accent); outline-offs
 input[type=range]:disabled { opacity: var(--disabled); cursor: default; }
 
 /* ---------- Уведомления ---------- */
-/* в свободной середине верхней строки: одна строка, ничего не закрывает */
+/* в свободной середине верхней строки: ничего не закрывает, длинная причина — в две строки */
 .toasts { flex: 1 1 0; min-width: 0; display: flex; justify-content: center; pointer-events: none; }
 .toasts .toast {
   pointer-events: auto; width: auto; max-width: 100%; min-width: 0;
   padding: 4px 5px 4px 10px; gap: 8px; border-radius: var(--r); box-shadow: none;
 }
-.toasts .toast-text { flex-direction: row; align-items: baseline; gap: 8px; }
+.toasts .toast-text { flex-direction: row; align-items: center; gap: 8px; }
 .toasts .toast b { flex: none; }
-.toasts .toast small { display: block; white-space: nowrap; -webkit-line-clamp: unset; }
+.toasts .toast small { line-height: 1.25; }
 .toasts .toast .ticon svg { width: 16px; height: 16px; }
 .toast-action { margin-left: auto; flex: none; padding: 4px 10px; border-radius: var(--r); background: var(--s4); color: var(--text); font-weight: 600; font-size: var(--fs-sm); }
 .toast-action:hover { background: var(--accent); color: var(--accent-on); }

@@ -4,6 +4,7 @@
 
 (function () {
   const EPS = 1e-6;
+  const MIN_TOTAL = 0.1; // короче монтаж не сохранить, с
 
   // ---------- список кусков (чистые функции, проверяются в tests/montage.test.js) ----------
   const Cuts = {
@@ -55,6 +56,11 @@
         if (e < pc.e) kept.push({ s: e, e: pc.e });
       }
       return removed > EPS && removed + EPS >= min ? kept : p;
+    },
+    /// Убрать всё от a до b — «Начало здесь», «Конец здесь». Если почти ничего не останется, — как было.
+    trim(p, a, b, min) {
+      const next = Cuts.removeRange(p, a, b, min);
+      return Cuts.total(next) < MIN_TOTAL ? p : next;
     },
     // Один разрез без вырезки не прерывает исходный фрагмент при экспорте.
     exportRanges(p) {
@@ -257,6 +263,14 @@
       if (next !== p) apply(next);
     }
 
+    function trim(a, b) {
+      if (S.busy || M.anchor !== null) return;
+      const p = pieces();
+      const next = Cuts.trim(p, a, b, minLen());
+      if (next !== p) apply(next);
+      else if (Cuts.total(Cuts.removeRange(p, a, b, minLen())) < MIN_TOTAL) h.toast("Так ничего не останется", "", "info");
+    }
+
     function undo() {
       if (!isVideo() || S.busy || M.anchor !== null) return;
       if (M.hist.back()) (M.sel = -1), changed();
@@ -303,7 +317,7 @@
         render();
       } else if (act.id === "remove") {
         if (M.sel >= 0 && active()) apply(Cuts.remove(pieces(), M.sel));
-        else if (active()) h.toast("Сначала выберите кусок", `${keyLabel(keys.select[0])} и щелчок по куску на таймлайне`);
+        else if (active()) h.toast("Сначала выберите кусок", `${keyLabel(keys.select[0])} и щелчок по куску`);
         else return e.code === "Backspace"; // Delete без монтажа — как раньше, клип в корзину
       } else edit(act.id);
       return true;
@@ -385,7 +399,7 @@
       const total = Cuts.total(p);
       let summary = `${ranges.length} ${plural(ranges.length)} · ${h.fmt(total, 2)}`;
       if (!ranges.length) summary += " · Всё убрано. Отмените правку.";
-      else if (total < 0.1) summary += " · Для сохранения нужно хотя бы 0,1 с.";
+      else if (total < MIN_TOTAL) summary += " · Для сохранения нужно хотя бы 0,1 с.";
       preview.querySelector(".mt-count").textContent = summary;
       preview.querySelector("ol").replaceChildren(...ranges.map(({ s, e }) => {
         const li = document.createElement("li");
@@ -485,7 +499,7 @@
       const c = S.clip;
       if (!isVideo() || S.busy || !active() || M.anchor !== null) return;
       const p = pieces();
-      if (!p.length || Cuts.total(p) < 0.1) return h.toast("Нечего сохранять", "Все куски убраны — Ctrl+Z вернёт", "error");
+      if (!p.length || Cuts.total(p) < MIN_TOTAL) return h.toast("Нечего сохранять", "Ctrl+Z вернёт куски", "error");
       S.busy = true;
       h.updateExport();
       h.work.start(h.quality().startsWith("discord:") ? "Сжимаю монтаж под размер…" : "Сохраняю монтаж…");
@@ -499,7 +513,7 @@
           quality: h.quality(),
         });
         const sub = `${h.fmt(r.duration, 1)} · ${r.pieces} ${plural(r.pieces)} · ${h.mb(r.clip.size)}`;
-        if (!h.work.done(`Монтаж сохранён · ${sub}`, r.clip.path)) h.toast("Монтаж сохранён", sub, "scissors", { label: "Копировать", run: () => h.copyFile(r.clip.path) });
+        if (!h.work.done(sub, r.clip.path)) h.toast("Монтаж сохранён", sub, "scissors", { label: "Копировать", run: () => h.copyFile(r.clip.path) });
         S.busy = false;
         await h.loadClips(r.clip.path);
       } catch (e) {
@@ -567,6 +581,9 @@
       active: () => active() && isVideo(),
       total: () => (active() ? Cuts.total(pieces()) : 0),
       marking: () => M.anchor !== null,
+      first: () => pieces()[0].s,
+      trimBefore: (t) => trim(0, t),
+      trimAfter: (t) => trim(t, S.clip.duration),
       /// Что уйдёт в файл: [[начало, конец], …].
       pairs: () => Cuts.toPairs(Cuts.exportRanges(pieces())),
       key,

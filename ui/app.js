@@ -184,6 +184,7 @@ function main() {
     t.innerHTML = `<div class="ticon">${svg(icon)}</div><div class="toast-text"><b></b><small></small></div>`;
     t.querySelector("b").textContent = title;
     t.querySelector("small").textContent = sub;
+    t.title = sub; // длинная причина ошибки — целиком
     const close = () => {
       t.classList.add("out");
       setTimeout(() => t.remove(), 200);
@@ -200,7 +201,7 @@ function main() {
     }
     // одно уведомление за раз: новое заменяет старое
     $("#toasts").replaceChildren(t);
-    setTimeout(close, action ? action.ms || 9000 : icon === "error" ? 5000 : 2800);
+    setTimeout(close, action ? action.ms || 9000 : icon === "error" ? Math.max(5000, 70 * sub.length) : 2800);
   }
 
   async function call(cmd, args, errTitle) {
@@ -473,7 +474,7 @@ function main() {
       if (on) S.unveiled = null;
       renderClipList();
       renderVeil();
-      if (on) toast(cs.length > 1 ? `Скрыто: ${cs.length}` : "Запись скрыта", "Превью размыто, открыть можно только с подтверждением", "check");
+      if (on) toast(cs.length > 1 ? `Скрыто: ${cs.length}` : "Запись скрыта", "", "check");
     } catch (e) {
       toast("Не получилось", String(e), "error");
     }
@@ -1408,11 +1409,22 @@ function main() {
   $(".ph-knob").addEventListener("pointerdown", drag((t) => seek(t, true), "grabbing"));
   tl.addEventListener("pointerdown", drag((t) => seek(t, true)));
 
-  function setIn() { if (!S.clip) return; S.inT = clamp(S.t, 0, S.outT - MIN_LEN); updateAll(); }
-  function setOut() { if (!S.clip) return; S.outT = clamp(S.t, S.inT + MIN_LEN, S.clip.duration); updateAll(); }
+  // в монтаже границы отрезка — это его первый и последний куски
+  function setIn() { if (!S.clip || mt.marking()) return; if (mt.active()) return mt.trimBefore(S.t); S.inT = clamp(S.t, 0, S.outT - MIN_LEN); updateAll(); }
+  function setOut() { if (!S.clip || mt.marking()) return; if (mt.active()) return mt.trimAfter(S.t); S.outT = clamp(S.t, S.inT + MIN_LEN, S.clip.duration); updateAll(); }
   $("#btn-in").onclick = setIn;
   $("#btn-out").onclick = setOut;
-  $("#btn-last30").onclick = () => { if (!S.clip) return; S.outT = S.clip.duration; S.inT = Math.max(0, S.outT - 30); seek(S.inT); };
+  $("#btn-last30").onclick = () => {
+    if (!S.clip || mt.marking()) return;
+    const from = Math.max(0, S.clip.duration - 30);
+    if (mt.active()) {
+      mt.trimBefore(from);
+      return seek(Math.max(from, mt.first()));
+    }
+    S.outT = S.clip.duration;
+    S.inT = from;
+    seek(from);
+  };
   $("#btn-reset").onclick = () => { if (!S.clip) return; S.inT = 0; S.outT = S.clip.duration; updateAll(); };
 
   // монтаж: несколько кусков одним файлом (ui/montage.js)
@@ -1765,6 +1777,7 @@ function main() {
     const tooLong = S.exportQuality === "discord" && !sizeFit(len, S.discordMb, exportTracks(c)).ok;
     const no = S.busy || tooLong || mt.marking() || (mt.active() && len < 0.1);
     $("#btn-copy").disabled = no;
+    for (const id of ["#btn-in", "#btn-out", "#btn-last30"]) $(id).disabled = mt.marking();
     $("#btn-export").disabled = no || whole;
     if (S.exportQuality === "discord") renderQuality(); // подсказка зависит от длины отрезка
     mt.qualityHint();
@@ -1793,7 +1806,6 @@ function main() {
     if (replace && !(await confirmBox("Оставить только отрезок?", `В файле останется ${fmt(len, 1)}, остальное видео удалится.`, "Заменить"))) return;
     S.busy = true;
     updateExport();
-    const reencode = S.exportQuality !== "original";
     work.start(exportAction(replace));
     if (replace) {
       releaseMedia();
@@ -1811,10 +1823,9 @@ function main() {
         quality: qualityArg(),
       });
       const shift = S.inT - r.start;
-      const note = shift > 0.05 ? ` · начало на ${shift.toFixed(1)} с раньше (ключевой кадр)` : "";
-      const q = !reencode ? "" : S.exportQuality === "discord" ? ` · ${mb(r.clip.size)} из ${S.discordMb} МБ` : ` · ${QUALITY[S.exportQuality].name.toLowerCase()} качество, ${mb(r.clip.size)}`;
-      const sub = `${fmt(r.end - r.start, 1)}${q}${note}`;
-      if (!work.done(`${replace ? "Клип обрезан" : "Отрезок сохранён"} · ${sub}`, r.clip.path)) toast(replace ? "Клип обрезан" : "Отрезок сохранён", sub, "scissors", copyAction(r.clip.path));
+      const note = shift > 0.05 ? `Начало на ${shift.toFixed(1)} с раньше: без потерь режется только по ключевому кадру` : "";
+      const sub = `${fmt(r.end - r.start, 1)} · ${mb(r.clip.size)}${S.exportQuality === "discord" ? ` из ${S.discordMb} МБ` : ""}`;
+      if (!work.done(sub, r.clip.path, note)) toast(replace ? "Клип обрезан" : "Отрезок сохранён", sub, "scissors", copyAction(r.clip.path));
       await loadClips(r.clip.path);
     } catch (e) {
       work.fail();
@@ -1897,7 +1908,7 @@ function main() {
   async function copyShotImage(b64) {
     try {
       await api.call("copy_image", { pngBase64: b64 });
-      toast("Скопировано", "Ctrl+V вставит картинку в чат", "copy");
+      toast("Скопировано", "Ctrl+V", "copy");
     } catch (e) {
       toast("Не получилось скопировать", String(e), "error");
     }
@@ -2384,6 +2395,7 @@ function main() {
     const foot = $("#nav-foot");
     foot.textContent = `Clipback ${v}`;
     foot.classList.toggle("has-update", upd.state === "available");
+    $("#btn-settings").classList.toggle("has-update", upd.state === "available");
     if (upd.state === "available") foot.textContent += ` · есть ${upd.info.version}`;
     $("#upd-title").textContent =
       upd.state === "available" ? `Доступна версия ${upd.info.version}` : upd.state === "loading" ? `Обновление до ${upd.info.version}` : `Версия ${v}`;
@@ -2425,7 +2437,7 @@ function main() {
   $("#btn-report").onclick = async () => {
     try {
       const path = await api.call("save_report");
-      if (path) toast("Отчёт сохранён", "Пришлите этот файл разработчику", "info", { label: "Показать в папке", run: () => call("reveal_report", { path }, "Не удалось открыть папку") });
+      if (path) toast("Отчёт сохранён", "", "check", { label: "Показать в папке", run: () => call("reveal_report", { path }, "Не удалось открыть папку") });
     } catch (e) {
       toast("Не удалось сохранить отчёт", String(e), "error");
     }
@@ -2445,12 +2457,20 @@ function main() {
   api.on("update-progress", (p) => {
     if (p.total) $("#upd-progress").firstElementChild.style.width = `${Math.round((p.done / p.total) * 100)}%`;
   });
-  api.on("update-available", (info) => {
+  function updateFound(info) {
+    if (!info || upd.state === "loading") return;
     upd.info = info;
     upd.state = "available";
     renderUpdate();
-    if (MODE === "window") toast(`Доступна версия ${info.version}`, "Что нового и кнопка «Обновить» — в настройках → Программа", "info");
-  });
+    // проверка идёт каждые 6 часов, а окно открывают заново: об одной версии — не чаще раза в сутки
+    const told = (localStorageGet("clipback.updateTold") || "").split(" ");
+    if (MODE !== "window" || winHidden || (told[0] === info.version && Date.now() - told[1] < 864e5)) return;
+    localStorageSet("clipback.updateTold", `${info.version} ${Date.now()}`);
+    toast(`Доступна версия ${info.version}`, "", "info", { label: "Обновить", run: () => openSettings("app") });
+  }
+  api.on("update-available", updateFound);
+  // окна могло не быть, когда нашлось обновление; старая оболочка такой команды не знает
+  api.call("pending_update").then(updateFound).catch(() => {});
   $("#nav-foot").addEventListener("click", () => { if (upd.state === "available") openSettings("app"); });
   $("#set-monitor").addEventListener("change", (e) => saveSettings({ monitor: +e.target.value }));
   $("#set-height").addEventListener("change", (e) => saveSettings({ maxHeight: e.target.value ? +e.target.value : null }));
@@ -2759,6 +2779,7 @@ function main() {
     winHidden = false;
     renderState(true);
     syncMeter();
+    if (upd.state === "available") updateFound(upd.info); // нашлось, пока окно было спрятано
     if (clipsDirty) loadClips().catch(() => {}).finally(unparkMedia);
     else unparkMedia();
     resumeThumbs();

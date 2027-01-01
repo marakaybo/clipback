@@ -93,6 +93,21 @@ t("пустая вырезка, старый пропуск и вырезка к
   assert.deepStrictEqual(Cuts.removeRange(p, 5, 5 + F, F), P([5 + F, 15], [20, 30]));
 });
 
+t("«Начало здесь» и «Конец здесь» в монтаже", () => {
+  const p = P([0, 10], [20, 30], [40, 60]);
+  assert.deepStrictEqual(Cuts.trim(p, 0, 5, F), P([5, 10], [20, 30], [40, 60]), "внутри куска");
+  assert.deepStrictEqual(Cuts.trim(p, 0, 15, F), P([20, 30], [40, 60]), "курсор в убранном");
+  assert.deepStrictEqual(Cuts.trim(p, 35, 60, F), P([0, 10], [20, 30]), "курсор в убранном, конец");
+  assert.deepStrictEqual(Cuts.trim(p, 0, 30, F), P([40, 60]), "«Последние 30 с»: курсор на краю куска");
+  assert.strictEqual(Cuts.trim(p, 0, 0, F), p, "отрезать нечего");
+});
+
+t("обрезка не оставляет пустой монтаж", () => {
+  const p = P([10, 20], [30, 40]);
+  for (const [a, b] of [[0, 50], [0, 40], [10, 50], [0, 39.95]]) assert.strictEqual(Cuts.trim(p, a, b, F), p);
+  assert.deepStrictEqual(Cuts.trim(p, 0, 39.8, F), P([39.8, 40]));
+});
+
 t("соседние куски склеиваются в сводке экспорта, разрезы остаются редактируемыми", () => {
   const p = P([0, 5], [5, 10], [10, 12], [20, 30]);
   assert.deepStrictEqual(Cuts.exportRanges(p), P([0, 12], [20, 30]));
