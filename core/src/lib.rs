@@ -22,6 +22,7 @@ pub mod media;
 mod mic_watch;
 pub mod mux;
 pub mod recorder;
+mod redraw;
 pub mod mixer;
 pub mod proctree;
 pub mod montage;

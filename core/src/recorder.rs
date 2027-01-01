@@ -11,6 +11,7 @@ use crate::audio_watch::AudioWatch;
 use crate::audio::{MicLink, MicState};
 use crate::mixer::{self, AudioConfig};
 use crate::live::{LiveRec, Msg};
+use crate::redraw::{Redraw, Source};
 use crate::ring::Ring;
 use std::sync::Arc;
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoProcessorOutputView};
+use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView};
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -145,28 +146,37 @@ impl Drop for Recorder {
 struct Pipeline {
     /// Чистая копия экрана (из неё же — скриншоты).
     frame: ID3D11Texture2D,
-    /// Копия экрана с курсором — её и кодируем, если курсор включён.
-    composed: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    frame_in: ID3D11VideoProcessorInputView,
+    /// Копия экрана с курсором — её и кодируем, пока курсор виден.
+    composed: Option<Composed>,
     conv: Converter,
     pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    /// Последняя картинка, переведённая в NV12 (номер в `pool`).
+    last: usize,
+    redraw: Redraw,
+}
+
+struct Composed {
+    tex: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    input: ID3D11VideoProcessorInputView,
 }
 
 const POOL: usize = 8;
 
 fn build_pipeline(g: &Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32, cursor: bool) -> Result<Pipeline> {
+    let conv = Converter::new(&g.device, &g.context, in_w, in_h, out_w, out_h, fps)?;
     let frame = create_frame_texture(&g.device, in_w, in_h)?;
     let composed = if cursor {
-        let t = create_frame_texture(&g.device, in_w, in_h)?;
+        let tex = create_frame_texture(&g.device, in_w, in_h)?;
         let mut rtv = None;
-        unsafe { g.device.CreateRenderTargetView(&t, None, Some(&mut rtv))? };
-        Some((t, rtv.context("вид кадра для курсора")?))
+        unsafe { g.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
+        Some(Composed { target: rtv.context("вид кадра для курсора")?, input: conv.input(&tex)?, tex })
     } else {
         None
     };
-    let src = composed.as_ref().map(|(t, _)| t).unwrap_or(&frame);
-    let conv = Converter::new(&g.device, &g.context, src, out_w, out_h, fps)?;
     let pool = (0..POOL).map(|_| conv.make_target(&g.device)).collect::<Result<_>>()?;
-    Ok(Pipeline { frame, composed, conv, pool })
+    Ok(Pipeline { frame_in: conv.input(&frame)?, frame, composed, conv, pool, last: 0, redraw: Redraw::new() })
 }
 
 fn output_size(w: u32, h: u32, max_h: Option<u32>) -> (u32, u32) {
@@ -229,8 +239,6 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
         None
     };
     let mut pipe = build_pipeline(&g, in_w, in_h, out_w, out_h, fps, painter.is_some())?;
-    // кадр экрана обновился — копию с курсором нужно собрать заново
-    let mut frame_dirty = true;
     let mut enc = Encoder::new(
         &g.device,
         &EncoderSettings { width: out_w, height: out_h, fps, bitrate: cfg.bitrate_mbps.clamp(1, 200) * 1_000_000 },
@@ -281,7 +289,6 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     let mut idx = 0i64;
     let mut image_slot = 0;
     let mut have_frame = false;
-    let mut pool_i = 0;
     let (mut encoded, mut dropped) = (0u64, 0u64);
     let mut last_status = Instant::now();
     let mut encoded_at_status = 0u64;
@@ -445,7 +452,6 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                         // разрешение экрана изменилось — картинка масштабируется в прежний размер видео
                         dup.release();
                         pipe = build_pipeline(&g, d.Width, d.Height, out_w, out_h, fps, painter.is_some())?;
-                        frame_dirty = true;
                         continue;
                     }
                     unsafe { g.context.CopyResource(&pipe.frame, &tex) };
@@ -453,7 +459,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     image_slot = frame_slot(crate::audio::qpc_to_100ns(dup.present_qpc) - t0, fps);
                     copied = true;
                     have_frame = true;
-                    frame_dirty = true;
+                    pipe.redraw.image();
                     dbg.copies += 1;
                 }
                 Frame::Timeout => dbg.timeouts += 1,
@@ -537,25 +543,39 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             }
         }
         if have_frame && enc.wants_input() {
-            // курсор: чистый кадр + курсор поверх, только если что-то поменялось
-            if let (Some(painter), Some((ct, rtv))) = (painter.as_mut(), pipe.composed.as_ref()) {
-                if frame_dirty || dup.pointer_changed {
-                    unsafe { g.context.CopyResource(ct, &pipe.frame) };
-                    let d = texture_desc(ct);
-                    if let Err(e) = painter.draw(&g.device, &g.context, rtv, d.Width, d.Height, &dup.pointer) {
-                        crate::util::log(format!("курсор: {e:#}"));
-                    }
-                    frame_dirty = false;
-                    dup.pointer_changed = false;
+            // курсор виден — кодируем копию экрана с ним, иначе сразу чистый кадр;
+            // ничего не поменялось — подаём прошлую картинку ещё раз
+            let with_cursor = match (painter.as_mut(), pipe.composed.as_ref()) {
+                (Some(p), Some(c)) if dup.pointer.visible && dup.pointer.shape.is_some() => Some((p, c)),
+                _ => None,
+            };
+            let plan = pipe.redraw.plan(with_cursor.is_some(), dup.pointer_changed);
+            if let (true, Some((painter, c))) = (plan.compose, with_cursor) {
+                unsafe { g.context.CopyResource(&c.tex, &pipe.frame) };
+                let d = texture_desc(&c.tex);
+                if let Err(e) = painter.draw(&g.device, &g.context, &c.target, d.Width, d.Height, &dup.pointer) {
+                    crate::util::log(format!("курсор: {e:#}"));
                 }
+                dup.pointer_changed = false;
+                dbg.composed += 1;
             }
-            let (tex, view) = &pipe.pool[pool_i];
-            pipe.conv.convert(view)?;
+            if plan.convert {
+                let input = match (plan.source, &pipe.composed) {
+                    (Source::Composed, Some(c)) => &c.input,
+                    _ => &pipe.frame_in,
+                };
+                // следующая текстура — только для новой картинки: прошлые ещё может читать кодировщик
+                let next = (pipe.last + 1) % POOL;
+                pipe.conv.convert(input, &pipe.pool[next].1)?;
+                pipe.last = next;
+                dbg.converted += 1;
+            }
+            pipe.redraw.done(&plan);
+            let (tex, _) = &pipe.pool[pipe.last];
             // If acquisition crossed a long stall, date the new surface by
             // its DXGI present. An old or repeated surface keeps its slot.
             output_slot = picture_slot(idx, image_slot, fps);
             enc.push(tex, output_slot)?;
-            pool_i = (pool_i + 1) % POOL;
             encoded += 1;
         } else if have_frame {
             dropped += 1;
@@ -656,6 +676,9 @@ impl Health {
 struct Dbg {
     new_frames: u32,
     copies: u32,
+    /// Копий с курсором и переводов в NV12.
+    composed: u32,
+    converted: u32,
     timeouts: u32,
     lost: u32,
     enc_busy: u32,

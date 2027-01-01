@@ -14,18 +14,14 @@ pub struct Converter {
     vctx: ID3D11VideoContext,
     enumr: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
-    input_view: Option<ID3D11VideoProcessorInputView>,
     out_w: u32,
     out_h: u32,
 }
 
 impl Converter {
-    /// `src` — постоянная BGRA-текстура, куда копируется последний кадр экрана.
-    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, src: &ID3D11Texture2D, out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
-        let sd = crate::capture::texture_desc(src);
-        let mut c = Self::build(device, context, sd.Width, sd.Height, out_w, out_h, fps, false)?;
-        c.input_view = Some(c.view_for(src, 0)?);
-        Ok(c)
+    /// Для кадров экрана (BGRA размером `in_w`×`in_h`): вход — виды из `input`.
+    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
+        Self::build(device, context, in_w, in_h, out_w, out_h, fps, false)
     }
 
     /// Для кадров видео (NV12 из декодера): вход — YUV BT.709, кадры подаются через `convert_texture`.
@@ -66,7 +62,12 @@ impl Converter {
             vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&full_out));
         }
 
-        Ok(Self { vdev, vctx, enumr, vp, input_view: None, out_w, out_h })
+        Ok(Self { vdev, vctx, enumr, vp, out_w, out_h })
+    }
+
+    /// Подключить постоянную текстуру, куда копируются кадры экрана, — для `convert`.
+    pub fn input(&self, src: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
+        self.view_for(src, 0)
     }
 
     fn view_for(&self, src: &ID3D11Texture2D, slice: u32) -> Result<ID3D11VideoProcessorInputView> {
@@ -100,9 +101,8 @@ impl Converter {
         Ok((tex, view.unwrap()))
     }
 
-    pub fn convert(&self, target: &ID3D11VideoProcessorOutputView) -> Result<()> {
-        let view = self.input_view.clone().context("нет входного кадра")?;
-        self.blt(&view, target)
+    pub fn convert(&self, input: &ID3D11VideoProcessorInputView, target: &ID3D11VideoProcessorOutputView) -> Result<()> {
+        self.blt(input, target)
     }
 
     fn blt(&self, input: &ID3D11VideoProcessorInputView, target: &ID3D11VideoProcessorOutputView) -> Result<()> {
