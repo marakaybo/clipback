@@ -130,3 +130,36 @@ fn agc_lifts_quiet_voice_but_not_silence() {
     agc.process(&mut loud);
     assert!(loud.iter().all(|x| x.abs() <= 1.0));
 }
+
+#[test]
+fn live_gain_keeps_both_values_and_rejects_nonsense() {
+    let g = LiveGain::new(0.5, true);
+    assert_eq!(g.get(), (0.5, true));
+    g.set(2.0, false);
+    assert_eq!(g.get(), (2.0, false));
+    g.set(100.0, true);
+    assert_eq!(g.get(), (8.0, true), "те же пределы, что и при запуске");
+    g.set(f32::NAN, false);
+    assert_eq!(g.get(), (1.0, false));
+}
+
+#[test]
+fn live_gain_changes_only_microphone() {
+    let cfg = AudioConfig { mic: true, mic_gain: 0.5, mic_agc: true, ..Default::default() };
+    let mut l = layout(&cfg);
+    let mut agcs: Vec<Option<Agc>> = l.sources.iter().map(|s| s.agc.then(Agc::new)).collect();
+    let mut voice = vec![0.02f32; 48_000];
+    agcs[1].as_mut().unwrap().process(&mut voice);
+    let reached = agcs[1].as_ref().unwrap().gain;
+    assert!(reached > 1.5);
+
+    apply_mic_gain(&mut l.sources, &mut agcs, (3.0, true));
+    assert_eq!((l.sources[0].gain, l.sources[1].gain), (1.0, 3.0));
+    assert!(agcs[0].is_none());
+    assert_eq!(agcs[1].as_ref().unwrap().gain, reached, "громкость голоса не сбрасывается");
+
+    apply_mic_gain(&mut l.sources, &mut agcs, (3.0, false));
+    assert!(agcs[1].is_none() && !l.sources[1].agc);
+    apply_mic_gain(&mut l.sources, &mut agcs, (3.0, true));
+    assert_eq!(agcs[1].as_ref().unwrap().gain, 1.0);
+}

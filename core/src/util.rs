@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
@@ -14,6 +15,36 @@ pub fn log(msg: impl AsRef<str>) {
     match LOGGER.get() {
         Some(f) => f(msg.as_ref()),
         None => eprintln!("{}", msg.as_ref()),
+    }
+}
+
+/// Когда периодическая сводка попадает в журнал: первая, при переходе «хорошо» ↔ «плохо»
+/// и дальше раз в час. Раньше сводки были 97 % журнала и за две недели вытесняли из него
+/// настоящие ошибки.
+#[derive(Default)]
+pub(crate) struct LogPace {
+    last: Option<Instant>,
+    bad: bool,
+}
+
+impl LogPace {
+    /// `remind` — через сколько повторить, если ничего не изменилось (см. `log_remind`).
+    pub(crate) fn due(&mut self, bad: bool, now: Instant, remind: Duration) -> bool {
+        if self.bad == bad && self.last.is_some_and(|t| now.duration_since(t) < remind) {
+            return false;
+        }
+        self.last = Some(now);
+        self.bad = bad;
+        true
+    }
+}
+
+/// Раз в час; с CLIPBACK_DIAG_SECS (проверка вручную) — каждую сводку.
+pub(crate) fn log_remind() -> Duration {
+    if std::env::var_os("CLIPBACK_DIAG_SECS").is_some() {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(3600)
     }
 }
 
@@ -59,10 +90,18 @@ pub fn exe_path(pid: u32) -> Option<String> {
     crate::proctree::image_path(pid)
 }
 
+/// Обычное развёрнутое окно с заголовком. Если панель задач скрывается сама или её нет
+/// на этом мониторе, такое окно тоже закрывает весь экран, но это не игра (ChatGPT, браузер).
+/// У игр и видео во весь экран заголовка нет.
+fn plain_maximized(style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_MAXIMIZE};
+    style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
 /// Окно в фокусе закрывает весь прямоугольник `r` (игра во весь экран на этом мониторе)?
 /// Возвращает заголовок такого окна.
 pub fn fullscreen_window_on(r: windows::Win32::Foundation::RECT) -> Option<String> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowTextW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GWL_STYLE};
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -71,6 +110,9 @@ pub fn fullscreen_window_on(r: windows::Win32::Foundation::RECT) -> Option<Strin
         let mut w = windows::Win32::Foundation::RECT::default();
         GetWindowRect(hwnd, &mut w).ok()?;
         if !(w.left <= r.left && w.top <= r.top && w.right >= r.right && w.bottom >= r.bottom) {
+            return None;
+        }
+        if plain_maximized(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) {
             return None;
         }
         let mut buf = [0u16; 256];

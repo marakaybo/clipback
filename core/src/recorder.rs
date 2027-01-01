@@ -5,10 +5,13 @@
 use crate::capture::{texture_desc, Duplicator, Frame};
 use crate::convert::{create_frame_texture, Converter};
 use crate::encoder::{frame_pts, Encoder, EncoderSettings};
+use crate::freeze_watch::FreezeWatch;
 use crate::gpu::{self, Gpu};
 use crate::audio_watch::AudioWatch;
+use crate::audio::{MicLink, MicState};
 use crate::mixer::{self, AudioConfig};
 use crate::live::{LiveRec, Msg};
+use crate::redraw::{Redraw, Source};
 use crate::ring::Ring;
 use std::sync::Arc;
 use anyhow::{Context, Result};
@@ -16,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoProcessorOutputView};
+use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView};
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -32,6 +35,8 @@ pub struct Config {
     /// Уменьшить картинку, если она выше этого значения (например, 1080).
     pub max_height: Option<u32>,
     pub audio: AudioConfig,
+    /// Имя выбранного микрофона (`audio.mic_device`) — по нему он найдётся, если его id пропал.
+    pub mic_name: Option<String>,
     /// Рисовать курсор мыши в записи.
     pub cursor: bool,
 }
@@ -46,19 +51,27 @@ impl Default for Config {
             out_dir: crate::util::videos_dir().join("Clipback"),
             max_height: None,
             audio: AudioConfig::default(),
+            mic_name: None,
             cursor: true,
         }
     }
 }
 
+/// Проверка места и папки перед сохранением. Работает в потоке сохранения, когда повтор уже
+/// взят из буфера: спящий диск не сдвинет конец клипа и не задержит окна программы.
+/// Возвращает папку; ошибка приходит в `Event::SaveFailed`, повтор остаётся в буфере.
+pub type Prepare = Box<dyn FnOnce() -> anyhow::Result<PathBuf> + Send>;
+
 pub enum Command {
     /// Сохранить последние `seconds` секунд (None — весь буфер).
     /// `label` — начало имени файла (обычно название игры).
-    /// `dir` — куда сохранить (None — папка клипов из настроек).
-    Save { seconds: Option<u32>, label: Option<String>, dir: Option<PathBuf> },
-    /// Snapshot now. Resolve the staging directory on the save worker.
-    StageReplay { label: Option<String>, prepare: Box<dyn FnOnce() -> anyhow::Result<PathBuf> + Send> },
+    /// `dir` — куда сохранить (None — папка клипов из настроек); `prepare` важнее.
+    Save { seconds: Option<u32>, label: Option<String>, dir: Option<PathBuf>, prepare: Option<Prepare> },
+    /// То же, но сначала на быстрый диск: `Event::Saved` придёт с `staged`.
+    StageReplay { seconds: Option<u32>, label: Option<String>, prepare: Prepare },
     SetBufferLength(u32),
+    /// Усиление микрофона и автоусиление — сразу, без перезапуска: буфер остаётся.
+    SetMicGain { gain: f32, agc: bool },
     /// PNG текущего кадра экрана.
     Screenshot { reply: Sender<Result<crate::shot::RawImage, String>> },
     /// Начать полноценную запись в файл (с последнего ключевого кадра буфера).
@@ -86,6 +99,9 @@ pub enum Event {
     CaptureBlocked { game: String, exe: Option<String> },
     /// Кадры экрана снова идут.
     CaptureOk,
+    /// Сменилось состояние микрофона (приходит и первый раз — после запуска записи).
+    /// `name` — микрофон, который пишется.
+    MicState { state: MicState, name: Option<String> },
     Error { message: String },
 }
 
@@ -120,7 +136,7 @@ impl Recorder {
     }
 
     pub fn save(&self, seconds: Option<u32>, label: Option<String>) {
-        let _ = self.tx.send(Command::Save { seconds, label, dir: None });
+        let _ = self.tx.send(Command::Save { seconds, label, dir: None, prepare: None });
     }
 }
 
@@ -137,28 +153,37 @@ impl Drop for Recorder {
 struct Pipeline {
     /// Чистая копия экрана (из неё же — скриншоты).
     frame: ID3D11Texture2D,
-    /// Копия экрана с курсором — её и кодируем, если курсор включён.
-    composed: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    frame_in: ID3D11VideoProcessorInputView,
+    /// Копия экрана с курсором — её и кодируем, пока курсор виден.
+    composed: Option<Composed>,
     conv: Converter,
     pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    /// Последняя картинка, переведённая в NV12 (номер в `pool`).
+    last: usize,
+    redraw: Redraw,
+}
+
+struct Composed {
+    tex: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    input: ID3D11VideoProcessorInputView,
 }
 
 const POOL: usize = 8;
 
 fn build_pipeline(g: &Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32, cursor: bool) -> Result<Pipeline> {
+    let conv = Converter::new(&g.device, &g.context, in_w, in_h, out_w, out_h, fps)?;
     let frame = create_frame_texture(&g.device, in_w, in_h)?;
     let composed = if cursor {
-        let t = create_frame_texture(&g.device, in_w, in_h)?;
+        let tex = create_frame_texture(&g.device, in_w, in_h)?;
         let mut rtv = None;
-        unsafe { g.device.CreateRenderTargetView(&t, None, Some(&mut rtv))? };
-        Some((t, rtv.context("вид кадра для курсора")?))
+        unsafe { g.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
+        Some(Composed { target: rtv.context("вид кадра для курсора")?, input: conv.input(&tex)?, tex })
     } else {
         None
     };
-    let src = composed.as_ref().map(|(t, _)| t).unwrap_or(&frame);
-    let conv = Converter::new(&g.device, &g.context, src, out_w, out_h, fps)?;
     let pool = (0..POOL).map(|_| conv.make_target(&g.device)).collect::<Result<_>>()?;
-    Ok(Pipeline { frame, composed, conv, pool })
+    Ok(Pipeline { frame_in: conv.input(&frame)?, frame, composed, conv, pool, last: 0, redraw: Redraw::new() })
 }
 
 fn output_size(w: u32, h: u32, max_h: Option<u32>) -> (u32, u32) {
@@ -221,8 +246,6 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
         None
     };
     let mut pipe = build_pipeline(&g, in_w, in_h, out_w, out_h, fps, painter.is_some())?;
-    // кадр экрана обновился — копию с курсором нужно собрать заново
-    let mut frame_dirty = true;
     let mut enc = Encoder::new(
         &g.device,
         &EncoderSettings { width: out_w, height: out_h, fps, bitrate: cfg.bitrate_mbps.clamp(1, 200) * 1_000_000 },
@@ -232,7 +255,9 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     // One QPC epoch for WASAPI packets, DXGI presents and output deadlines.
     let t0 = crate::audio::qpc_now();
     let (atx, arx) = mpsc::channel();
-    let (mut hub, audio_error) = match mixer::start(&cfg.audio, t0, atx.clone()) {
+    let mic = MicLink { name: cfg.mic_name.clone(), notify: Some(mic_events(events.clone())) };
+    let mut audio_cfg = cfg.audio.clone();
+    let (mut hub, audio_error) = match mixer::start(&audio_cfg, mic.clone(), t0, atx.clone()) {
         Ok(h) => (h, None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
@@ -256,24 +281,24 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
 
     // Сторож захвата: Desktop Duplication иногда «замирает» (полноэкранная игра, смена режима
     // экрана) — ошибок нет, а новых кадров тоже нет, и в повтор шла одна и та же картинка.
-    // Если экран давно не обновлялся, а на мониторе игра во весь экран, — перезапускаем захват.
-    // Раз в 10 минут пишем в журнал сводку: по ней видно, что происходило с захватом.
+    // Если экран давно не обновлялся, а на мониторе игра во весь экран, — перезапускаем захват
+    // (когда именно — см. `FreezeWatch`).
+    // Раз в 10 минут проверяем, что происходило с захватом; сводка в журнал — по `LogPace`.
     let mon_rect = unsafe { g.output.GetDesc() }.map(|d| d.DesktopCoordinates).unwrap_or_default();
-    let mut last_new = Instant::now();
-    let mut last_kick = Instant::now();
+    let mut freeze = FreezeWatch::new(Instant::now());
     let mut last_watch = Instant::now();
     let mut stale_note: Option<Instant> = None; // когда писали «экран не обновляется»
     let mut stale_logged = false;
-    let mut kicks_in_row = 0u32;
     // игра, которая сейчас не попадает в захват (о ней уже сообщили)
     let mut blocked: Option<String> = None;
     let mut health = Health::new();
+    let mut health_checked = Instant::now();
+    let mut health_pace = crate::util::LogPace::default();
 
     let frame_ns = 1_000_000_000u64 / fps as u64;
     let mut idx = 0i64;
     let mut image_slot = 0;
     let mut have_frame = false;
-    let mut pool_i = 0;
     let (mut encoded, mut dropped) = (0u64, 0u64);
     let mut last_status = Instant::now();
     let mut encoded_at_status = 0u64;
@@ -322,6 +347,14 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     }
                 }
                 Command::SetBufferLength(s) => ring.set_length(s),
+                Command::SetMicGain { gain, agc } => {
+                    // и в настройки: с ними звук перезапустится, если его поток упадёт
+                    audio_cfg.mic_gain = gain;
+                    audio_cfg.mic_agc = agc;
+                    if let Some(h) = &hub {
+                        h.set_mic_gain(gain, agc);
+                    }
+                }
                 Command::Screenshot { reply } => {
                     let r = if have_frame {
                         crate::shot::grab(&g, &pipe.frame).map_err(|e| format!("{e:#}"))
@@ -331,9 +364,9 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     let _ = reply.send(r);
                 }
                 save @ (Command::Save { .. } | Command::StageReplay { .. }) => {
-                    let (seconds, label, dir, prepare) = match save {
-                        Command::Save { seconds, label, dir } => (seconds, label, dir, None),
-                        Command::StageReplay { label, prepare } => (None, label, None, Some(prepare)),
+                    let (seconds, label, dir, prepare, staged) = match save {
+                        Command::Save { seconds, label, dir, prepare } => (seconds, label, dir, prepare, false),
+                        Command::StageReplay { seconds, label, prepare } => (seconds, label, None, Some(prepare), true),
                         _ => unreachable!(),
                     };
                     let snap = ring.snapshot_all(seconds);
@@ -346,8 +379,9 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     // запись идёт в отдельном потоке — захват не прерывается; при остановке
                     // (выход из программы) поток дожидаемся, иначе клип остался бы `.part`
                     finishing.0.retain(|t| !t.is_finished());
-                    let t = std::thread::spawn(move || {
-                        let staged = prepare.is_some();
+                    let failed = events.clone();
+                    let t = std::thread::Builder::new().name("clipback-save".into()).spawn(move || {
+                        lower_priority();
                         let dir = match prepare {
                             Some(prepare) => match prepare() {
                                 Ok(dir) => dir,
@@ -384,7 +418,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                             Err(e) => ev.send(Event::SaveFailed { message: format!("{e:#}") }),
                         };
                     });
-                    finishing.0.push(t);
+                    match t {
+                        Ok(t) => finishing.0.push(t),
+                        Err(e) => {
+                            let _ = failed.send(Event::SaveFailed { message: format!("поток сохранения не запустился: {e}") });
+                        }
+                    }
                 }
             }
         }
@@ -420,26 +459,23 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                         continue;
                     }
                     health.image_frames += 1;
-                    let gap = last_new.elapsed();
-                    if gap > health.longest_gap {
-                        health.longest_gap = gap;
+                    let now = Instant::now();
+                    health.longest_gap = health.longest_gap.max(freeze.still(now));
+                    if let Some(r) = freeze.image(now) {
+                        if std::mem::take(&mut stale_logged) {
+                            crate::util::log(format!(
+                                "захват: кадры снова идут (не было {:.0} с, перезапусков захвата: {})",
+                                r.gap.as_secs_f64(),
+                                r.restarts
+                            ));
+                        }
                     }
-                    last_new = Instant::now();
-                    if stale_logged {
-                        stale_logged = false;
-                        crate::util::log(format!(
-                            "захват: кадры снова идут (не было {:.0} с, перезапусков захвата: {kicks_in_row})",
-                            gap.as_secs_f64()
-                        ));
-                    }
-                    kicks_in_row = 0;
                     let d = texture_desc(&tex);
                     let fd = texture_desc(&pipe.frame);
                     if (d.Width, d.Height) != (fd.Width, fd.Height) {
                         // разрешение экрана изменилось — картинка масштабируется в прежний размер видео
                         dup.release();
                         pipe = build_pipeline(&g, d.Width, d.Height, out_w, out_h, fps, painter.is_some())?;
-                        frame_dirty = true;
                         continue;
                     }
                     unsafe { g.context.CopyResource(&pipe.frame, &tex) };
@@ -447,7 +483,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     image_slot = frame_slot(crate::audio::qpc_to_100ns(dup.present_qpc) - t0, fps);
                     copied = true;
                     have_frame = true;
-                    frame_dirty = true;
+                    pipe.redraw.image();
                     dbg.copies += 1;
                 }
                 Frame::Timeout => dbg.timeouts += 1,
@@ -457,17 +493,14 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
         }
         if last_watch.elapsed() >= Duration::from_secs(1) {
             last_watch = Instant::now();
-            let stale = last_new.elapsed();
-            // перезапуск, который не помог, повторяем всё реже: 3, 6, 12, 24, 48 с
-            let kick_every = Duration::from_secs(3 << kicks_in_row.min(4));
-            if stale > Duration::from_secs(3) && last_kick.elapsed() > kick_every && !dup.waiting() {
+            if freeze.should_restart(last_watch) && !dup.waiting() {
                 if let Some(title) = crate::util::fullscreen_window_on(mon_rect) {
-                    last_kick = Instant::now();
-                    kicks_in_row += 1;
+                    let stale = freeze.still(last_watch);
+                    let n = freeze.restarted(last_watch);
                     health.kicks += 1;
-                    dup.reset();
-                    // в журнал — не чаще раза в 5 минут
-                    if stale_note.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
+                    dup.restart();
+                    // в журнал — первый перезапуск подряд и не чаще раза в 5 минут
+                    if n == 1 && stale_note.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
                         stale_note = Some(Instant::now());
                         stale_logged = true;
                         crate::util::log(format!(
@@ -481,7 +514,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             // пропуск в буфере и в записи заполнится тишиной); захват экрана не трогаем
             if hub.as_ref().is_some_and(|h| !h.alive()) && audio_watch.dead(Instant::now()) {
                 hub = None;
-                match mixer::start(&cfg.audio, t0, atx.clone()) {
+                match mixer::start(&audio_cfg, mic.clone(), t0, atx.clone()) {
                     Ok(h) => {
                         crate::util::log(format!("звук: поток звука остановился — перезапустил (раз подряд: {})", audio_watch.restarts()));
                         hub = h;
@@ -506,9 +539,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                 crate::util::log(format!("захват: кадры снова идут (игра «{game}»)"));
                 let _ = events.send(Event::CaptureOk);
             }
-            if health.since.elapsed() >= crate::audio::Diag::every() * 2 {
-                health.report(&mut dup.stats, dropped);
-                health = Health::new();
+            if health_checked.elapsed() >= crate::audio::Diag::every() * 2 {
+                health_checked = Instant::now();
+                if health_pace.due(dup.stats.bad(), health_checked, crate::util::log_remind()) {
+                    health.report(&mut dup.stats, dropped);
+                    health = Health::new();
+                }
             }
         }
         let remaining = due - crate::audio::qpc_now();
@@ -534,25 +570,39 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             }
         }
         if have_frame && enc.wants_input() {
-            // курсор: чистый кадр + курсор поверх, только если что-то поменялось
-            if let (Some(painter), Some((ct, rtv))) = (painter.as_mut(), pipe.composed.as_ref()) {
-                if frame_dirty || dup.pointer_changed {
-                    unsafe { g.context.CopyResource(ct, &pipe.frame) };
-                    let d = texture_desc(ct);
-                    if let Err(e) = painter.draw(&g.device, &g.context, rtv, d.Width, d.Height, &dup.pointer) {
-                        crate::util::log(format!("курсор: {e:#}"));
-                    }
-                    frame_dirty = false;
-                    dup.pointer_changed = false;
+            // курсор виден — кодируем копию экрана с ним, иначе сразу чистый кадр;
+            // ничего не поменялось — подаём прошлую картинку ещё раз
+            let with_cursor = match (painter.as_mut(), pipe.composed.as_ref()) {
+                (Some(p), Some(c)) if dup.pointer.visible && dup.pointer.shape.is_some() => Some((p, c)),
+                _ => None,
+            };
+            let plan = pipe.redraw.plan(with_cursor.is_some(), dup.pointer_changed);
+            if let (true, Some((painter, c))) = (plan.compose, with_cursor) {
+                unsafe { g.context.CopyResource(&c.tex, &pipe.frame) };
+                let d = texture_desc(&c.tex);
+                if let Err(e) = painter.draw(&g.device, &g.context, &c.target, d.Width, d.Height, &dup.pointer) {
+                    crate::util::log(format!("курсор: {e:#}"));
                 }
+                dup.pointer_changed = false;
+                dbg.composed += 1;
             }
-            let (tex, view) = &pipe.pool[pool_i];
-            pipe.conv.convert(view)?;
+            if plan.convert {
+                let input = match (plan.source, &pipe.composed) {
+                    (Source::Composed, Some(c)) => &c.input,
+                    _ => &pipe.frame_in,
+                };
+                // следующая текстура — только для новой картинки: прошлые ещё может читать кодировщик
+                let next = (pipe.last + 1) % POOL;
+                pipe.conv.convert(input, &pipe.pool[next].1)?;
+                pipe.last = next;
+                dbg.converted += 1;
+            }
+            pipe.redraw.done(&plan);
+            let (tex, _) = &pipe.pool[pipe.last];
             // If acquisition crossed a long stall, date the new surface by
             // its DXGI present. An old or repeated surface keeps its slot.
             output_slot = picture_slot(idx, image_slot, fps);
             enc.push(tex, output_slot)?;
-            pool_i = (pool_i + 1) % POOL;
             encoded += 1;
         } else if have_frame {
             dropped += 1;
@@ -590,6 +640,22 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     }
 }
 
+/// Сохранение повтора уступает процессор игре: клип допишется на доли секунды позже,
+/// зато нажатие клавиши посреди боя не отнимет у неё время. Фоновый режим не нужен —
+/// он замедлил бы и диск.
+fn lower_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        crate::util::log(format!("приоритет сохранения не понизился: {e}"));
+    }
+}
+
+fn mic_events(events: Sender<Event>) -> crate::audio::MicNotify {
+    Arc::new(move |state, name| {
+        let _ = events.send(Event::MicState { state, name });
+    })
+}
+
 fn push_video(ring: &mut Ring, live: &Option<LiveRec>, p: crate::encoder::Packet) {
     let p = Arc::new(p);
     if let Some(l) = live {
@@ -610,7 +676,7 @@ impl Drop for Finishing {
     }
 }
 
-/// Сводка о захвате за 10 минут — в журнал.
+/// Сводка о захвате с прошлой такой строки — в журнал.
 struct Health {
     since: Instant,
     /// Кадров с новой картинкой и кадров, где сдвинулась только мышь.
@@ -629,8 +695,10 @@ impl Health {
         let mins = self.since.elapsed().as_secs_f64() / 60.0;
         let err = if cap.last_error.is_empty() { String::new() } else { format!(", последняя ошибка: {}", cap.last_error) };
         crate::util::log(format!(
-            "захват за {mins:.0} мин: кадров с новой картинкой {}, только движений мыши {}, самая долгая пауза картинки {:.0} с, потерь захвата {}, ошибок {}, пересозданий {} (неудачных {}), перезапусков сторожем {}, пропущено кадров видео всего {dropped_total}{err}",
+            "захват за {mins:.0} мин: кадров с новой картинкой {} (обновлений экрана в них {}, по {:.1} на кадр), только движений мыши {}, самая долгая пауза картинки {:.0} с, потерь захвата {}, ошибок {}, пересозданий {} (неудачных {}), перезапусков сторожем {}, пропущено кадров видео всего {dropped_total}{err}",
             self.image_frames,
+            cap.updates,
+            cap.updates as f64 / self.image_frames.max(1) as f64,
             self.pointer_frames,
             self.longest_gap.as_secs_f64(),
             cap.losses,
@@ -647,6 +715,9 @@ impl Health {
 struct Dbg {
     new_frames: u32,
     copies: u32,
+    /// Копий с курсором и переводов в NV12.
+    composed: u32,
+    converted: u32,
     timeouts: u32,
     lost: u32,
     enc_busy: u32,

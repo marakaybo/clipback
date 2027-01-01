@@ -149,10 +149,33 @@ fn resampler_correction_changes_length() {
 #[test]
 fn sane_time_rejects_nonsense() {
     let now = 100_000_000;
-    assert_eq!(sane_time(now - 200_000, 480, 48_000, now), now - 200_000, "нормальная метка");
-    assert_eq!(sane_time(0, 480, 48_000, now), now - 100_000, "нет метки");
-    assert_eq!(sane_time(now + 10_000_000, 480, 48_000, now), now - 100_000, "из будущего");
-    assert_eq!(sane_time(now - 50_000_000, 480, 48_000, now), now - 100_000, "на 5 с в прошлом");
+    assert_eq!(sane_time(now - 200_000, 480, 0, 48_000, now), now - 200_000, "нормальная метка");
+    assert_eq!(sane_time(0, 480, 0, 48_000, now), now - 100_000, "нет метки");
+    assert_eq!(sane_time(now + 10_000_000, 480, 0, 48_000, now), now - 100_000, "из будущего");
+    assert_eq!(sane_time(now - 50_000_000, 480, 0, 48_000, now), now - 100_000, "на 5 с в прошлом");
+}
+
+#[test]
+fn packets_read_together_without_timestamps_do_not_overlap() {
+    // за один опрос (20 мс) забрали два куска по 10 мс без меток: первый на 10 мс раньше второго
+    let now = 100_000_000;
+    let first = sane_time(0, 480, 480, 48_000, now);
+    let second = sane_time(0, 480, 0, 48_000, now);
+    assert_eq!(second - first, 100_000);
+    assert_eq!(second + 100_000, now);
+}
+
+#[test]
+fn chunks_of_one_poll_are_joined_only_when_adjacent() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut placed = vec![(0, packet(480, 0.1)), (480, packet(480, 0.2)), (2000, packet(10, 0.3)), (2010, packet(10, 0.4))];
+    send_placed(3, &tx, &mut placed);
+    let got: Vec<Chunk> = rx.try_iter().collect();
+    assert!(placed.is_empty() && got.iter().all(|c| c.source == 3));
+    assert_eq!(got.iter().map(|c| (c.pos, c.samples.len() / 2)).collect::<Vec<_>>(), vec![(0, 960), (2000, 20)]);
+    assert_eq!((got[0].samples[0], got[0].samples[960], got[1].samples[20]), (0.1, 0.2, 0.4));
+    send_placed(3, &tx, &mut placed);
+    assert!(rx.try_recv().is_err(), "нечего отправлять — не будим");
 }
 
 #[test]
@@ -169,6 +192,18 @@ fn stereo_from_formats() {
     assert!((l - 0.707).abs() < 1e-3 && (r - 0.707).abs() < 1e-3);
 }
 
+#[test]
+fn quiet_system_is_normal_but_silent_microphone_is_not() {
+    let st = PlaceStats { sent: 0, silence: 300 * RATE as i64, dropped: 0 };
+    assert!(!Diag::is_bad(&SourceKind::System, &st, 0), "ничего не играет");
+    assert!(!Diag::is_bad(&SourceKind::App("a.exe".into()), &st, 0));
+    assert!(Diag::is_bad(&SourceKind::Mic(None), &st, 0));
+    let ok = PlaceStats { sent: 300 * RATE as i64, ..Default::default() };
+    assert!(!Diag::is_bad(&SourceKind::Mic(None), &ok, 0));
+    assert!(Diag::is_bad(&SourceKind::Mic(None), &ok, 1), "переоткрывали");
+    assert!(Diag::is_bad(&SourceKind::System, &PlaceStats { dropped: 2 * RATE as i64, ..ok }, 0));
+}
+
 /// Диагностика: насколько часы микрофона расходятся с часами системы и что с этим
 /// делала старая расстановка кусков. Запуск: cargo test --release mic_clock_drift -- --ignored --nocapture
 #[test]
@@ -178,7 +213,7 @@ fn mic_clock_drift() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-        let o = open(&SourceKind::Mic(None), &en).unwrap();
+        let o = open(&SourceKind::Mic(None), None, &en).unwrap();
         let cap: IAudioCaptureClient = o.client.GetService().unwrap();
         o.client.Start().unwrap();
         let t0 = qpc_now();
