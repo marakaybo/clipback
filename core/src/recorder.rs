@@ -57,14 +57,21 @@ impl Default for Config {
     }
 }
 
+/// Проверка места и папки перед сохранением. Работает в потоке сохранения, когда повтор уже
+/// взят из буфера: спящий диск не сдвинет конец клипа и не задержит окна программы.
+/// Возвращает папку; ошибка приходит в `Event::SaveFailed`, повтор остаётся в буфере.
+pub type Prepare = Box<dyn FnOnce() -> anyhow::Result<PathBuf> + Send>;
+
 pub enum Command {
     /// Сохранить последние `seconds` секунд (None — весь буфер).
     /// `label` — начало имени файла (обычно название игры).
-    /// `dir` — куда сохранить (None — папка клипов из настроек).
-    Save { seconds: Option<u32>, label: Option<String>, dir: Option<PathBuf> },
-    /// Snapshot now. Resolve the staging directory on the save worker.
-    StageReplay { label: Option<String>, prepare: Box<dyn FnOnce() -> anyhow::Result<PathBuf> + Send> },
+    /// `dir` — куда сохранить (None — папка клипов из настроек); `prepare` важнее.
+    Save { seconds: Option<u32>, label: Option<String>, dir: Option<PathBuf>, prepare: Option<Prepare> },
+    /// То же, но сначала на быстрый диск: `Event::Saved` придёт с `staged`.
+    StageReplay { seconds: Option<u32>, label: Option<String>, prepare: Prepare },
     SetBufferLength(u32),
+    /// Усиление микрофона и автоусиление — сразу, без перезапуска: буфер остаётся.
+    SetMicGain { gain: f32, agc: bool },
     /// PNG текущего кадра экрана.
     Screenshot { reply: Sender<Result<crate::shot::RawImage, String>> },
     /// Начать полноценную запись в файл (с последнего ключевого кадра буфера).
@@ -129,7 +136,7 @@ impl Recorder {
     }
 
     pub fn save(&self, seconds: Option<u32>, label: Option<String>) {
-        let _ = self.tx.send(Command::Save { seconds, label, dir: None });
+        let _ = self.tx.send(Command::Save { seconds, label, dir: None, prepare: None });
     }
 }
 
@@ -249,7 +256,8 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     let t0 = crate::audio::qpc_now();
     let (atx, arx) = mpsc::channel();
     let mic = MicLink { name: cfg.mic_name.clone(), notify: Some(mic_events(events.clone())) };
-    let (mut hub, audio_error) = match mixer::start(&cfg.audio, mic.clone(), t0, atx.clone()) {
+    let mut audio_cfg = cfg.audio.clone();
+    let (mut hub, audio_error) = match mixer::start(&audio_cfg, mic.clone(), t0, atx.clone()) {
         Ok(h) => (h, None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
@@ -337,6 +345,14 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     }
                 }
                 Command::SetBufferLength(s) => ring.set_length(s),
+                Command::SetMicGain { gain, agc } => {
+                    // и в настройки: с ними звук перезапустится, если его поток упадёт
+                    audio_cfg.mic_gain = gain;
+                    audio_cfg.mic_agc = agc;
+                    if let Some(h) = &hub {
+                        h.set_mic_gain(gain, agc);
+                    }
+                }
                 Command::Screenshot { reply } => {
                     let r = if have_frame {
                         crate::shot::grab(&g, &pipe.frame).map_err(|e| format!("{e:#}"))
@@ -346,9 +362,9 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     let _ = reply.send(r);
                 }
                 save @ (Command::Save { .. } | Command::StageReplay { .. }) => {
-                    let (seconds, label, dir, prepare) = match save {
-                        Command::Save { seconds, label, dir } => (seconds, label, dir, None),
-                        Command::StageReplay { label, prepare } => (None, label, None, Some(prepare)),
+                    let (seconds, label, dir, prepare, staged) = match save {
+                        Command::Save { seconds, label, dir, prepare } => (seconds, label, dir, prepare, false),
+                        Command::StageReplay { seconds, label, prepare } => (seconds, label, None, Some(prepare), true),
                         _ => unreachable!(),
                     };
                     let snap = ring.snapshot_all(seconds);
@@ -364,7 +380,6 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                     let failed = events.clone();
                     let t = std::thread::Builder::new().name("clipback-save".into()).spawn(move || {
                         lower_priority();
-                        let staged = prepare.is_some();
                         let dir = match prepare {
                             Some(prepare) => match prepare() {
                                 Ok(dir) => dir,
@@ -497,7 +512,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             // пропуск в буфере и в записи заполнится тишиной); захват экрана не трогаем
             if hub.as_ref().is_some_and(|h| !h.alive()) && audio_watch.dead(Instant::now()) {
                 hub = None;
-                match mixer::start(&cfg.audio, mic.clone(), t0, atx.clone()) {
+                match mixer::start(&audio_cfg, mic.clone(), t0, atx.clone()) {
                     Ok(h) => {
                         crate::util::log(format!("звук: поток звука остановился — перезапустил (раз подряд: {})", audio_watch.restarts()));
                         hub = h;

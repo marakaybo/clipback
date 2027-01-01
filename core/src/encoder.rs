@@ -47,6 +47,14 @@ fn set_codec(api: &ICodecAPI, key: &GUID, v: VARIANT, what: &str) {
     }
 }
 
+/// Потолок битрейта относительно среднего. Динамичная игра держится у потолка, поэтому
+/// и память под буфер считать надо от него.
+pub const PEAK_RATIO: f64 = 1.5;
+
+fn peak_bitrate(mean: u32) -> u32 {
+    (f64::from(mean) * PEAK_RATIO) as u32
+}
+
 impl Encoder {
     pub fn new(device: &ID3D11Device, s: &EncoderSettings) -> Result<Self> {
         unsafe {
@@ -68,10 +76,10 @@ impl Encoder {
             if let Ok(api) = mft.cast::<ICodecAPI>() {
                 // 1 = переменный битрейт с потолком. Без потолка (2) NVENC в динамичных играх
                 // давал почти вдвое больше заданного (BF6: 11–13 Мбит/с при 6) — буфер в памяти
-                // и клипы на диске были больше, чем обещают настройки. Потолок — 1,5× от среднего.
+                // и клипы на диске были больше, чем обещают настройки. Потолок — `PEAK_RATIO` от среднего.
                 set_codec(&api, &CODECAPI_AVEncCommonRateControlMode, VARIANT::from(1u32), "режим битрейта");
                 set_codec(&api, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(s.bitrate), "битрейт");
-                set_codec(&api, &CODECAPI_AVEncCommonMaxBitRate, VARIANT::from(s.bitrate / 2 * 3), "предел битрейта");
+                set_codec(&api, &CODECAPI_AVEncCommonMaxBitRate, VARIANT::from(peak_bitrate(s.bitrate)), "предел битрейта");
                 // ключевой кадр каждую секунду — отрезок можно начать почти с любого места
                 set_codec(&api, &CODECAPI_AVEncMPVGOPSize, VARIANT::from(s.fps), "интервал ключевых кадров");
                 // без B-кадров: проще и надёжнее резать без перекодирования

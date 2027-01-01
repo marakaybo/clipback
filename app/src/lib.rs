@@ -663,7 +663,7 @@ fn save_replay(app: &AppHandle) {
     let expected = storage::replay_expected(app);
     let command = if settings.fast_replay {
         let stage = settings.replay_stage_dir;
-        Command::StageReplay { label, prepare: Box::new(move || {
+        Command::StageReplay { seconds: None, label, prepare: Box::new(move || {
             std::fs::create_dir_all(&stage)?;
             if !storage::enough_space(winutil::free_space(&stage), expected) {
                 anyhow::bail!("Мало места во временной папке {}", stage.display());
@@ -675,7 +675,7 @@ fn save_replay(app: &AppHandle) {
             show_toast(app, &r, "Клип не сохранён — повтор пока в памяти", "error");
             return;
         }
-        Command::Save { seconds: None, label, dir: Some(dest) }
+        Command::Save { seconds: None, label, dir: Some(dest), prepare: None }
     };
     if tx.send(command).is_err() {
         show_toast(app, "Не удалось сохранить повтор", "Запись буфера уже остановлена", "error");

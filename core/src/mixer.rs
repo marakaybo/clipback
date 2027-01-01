@@ -8,7 +8,7 @@ use crate::aac::{AacEncoder, AudioPacket};
 use crate::audio::{self, Chunk, MicLink, SourceKind, RATE};
 use anyhow::Result;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -100,6 +100,46 @@ pub struct TrackDef {
     pub sources: Vec<usize>,
 }
 
+/// Усиление микрофона в допустимых пределах (не число — как есть, без усиления).
+fn mic_gain(gain: f32) -> f32 {
+    if gain.is_finite() { gain.clamp(0.1, 8.0) } else { 1.0 }
+}
+
+/// Громкость микрофона, которую можно менять во время записи. Усиление и автоусиление
+/// лежат в одном числе, чтобы поток сведения не увидел одно новое, а другое старое.
+struct LiveGain(AtomicU64);
+
+impl LiveGain {
+    fn pack(gain: f32, agc: bool) -> u64 {
+        u64::from(mic_gain(gain).to_bits()) | u64::from(agc) << 32
+    }
+
+    fn new(gain: f32, agc: bool) -> Self {
+        Self(AtomicU64::new(Self::pack(gain, agc)))
+    }
+
+    fn set(&self, gain: f32, agc: bool) {
+        self.0.store(Self::pack(gain, agc), Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (f32, bool) {
+        let v = self.0.load(Ordering::Relaxed);
+        (f32::from_bits(v as u32), v >> 32 != 0)
+    }
+}
+
+/// Громкость микрофона сменили в настройках: применить к источникам. Автоусиление,
+/// которое уже работало, продолжает с набранного уровня.
+fn apply_mic_gain(sources: &mut [SourceDef], agcs: &mut [Option<Agc>], (gain, agc): (f32, bool)) {
+    for (s, a) in sources.iter_mut().zip(agcs).filter(|(s, _)| matches!(s.kind, SourceKind::Mic(_))) {
+        s.gain = gain;
+        if s.agc != agc {
+            s.agc = agc;
+            *a = agc.then(Agc::new);
+        }
+    }
+}
+
 pub struct Layout {
     pub sources: Vec<SourceDef>,
     pub tracks: Vec<TrackDef>,
@@ -113,7 +153,7 @@ pub fn layout(cfg: &AudioConfig) -> Layout {
         sources.len() - 1
     });
     let mic = cfg.mic.then(|| {
-        sources.push(SourceDef { kind: SourceKind::Mic(cfg.mic_device.clone()), gain: cfg.mic_gain.clamp(0.1, 8.0), agc: cfg.mic_agc });
+        sources.push(SourceDef { kind: SourceKind::Mic(cfg.mic_device.clone()), gain: mic_gain(cfg.mic_gain), agc: cfg.mic_agc });
         sources.len() - 1
     });
     if let (Some(s), Some(m)) = (sys, mic) {
@@ -143,6 +183,7 @@ pub fn track_names(cfg: &AudioConfig) -> Vec<String> {
 pub struct AudioHub {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    gain: Arc<LiveGain>,
     pub tracks: Vec<String>,
 }
 
@@ -150,6 +191,11 @@ impl AudioHub {
     /// Поток сведения работает. Если нет (паника, умер источник) — звук нужно перезапустить.
     pub fn alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Сменить усиление микрофона, не перезапуская звук.
+    pub fn set_mic_gain(&self, gain: f32, agc: bool) {
+        self.gain.set(gain, agc);
     }
 }
 
@@ -173,17 +219,19 @@ pub fn start(cfg: &AudioConfig, mic: MicLink, t0: i64, out: Sender<(usize, Audio
     let names: Vec<String> = lay.tracks.iter().map(|t| t.name.clone()).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    let gain = Arc::new(LiveGain::new(cfg.mic_gain, cfg.mic_agc));
+    let gain2 = gain.clone();
     let thread = std::thread::Builder::new().name("clipback-mixer".into()).spawn(move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
         // объекты Media Foundation живут в своём потоке — создаём их здесь
         match (0..lay.tracks.len()).map(|_| AacEncoder::new()).collect::<Result<Vec<_>>>() {
-            Ok(encoders) => mixer_loop(lay, encoders, mic, t0, out, stop2),
+            Ok(encoders) => mixer_loop(lay, encoders, mic, &gain2, t0, out, stop2),
             Err(e) => crate::util::log(format!("AAC: {e:#}")),
         }
     })?;
-    Ok(Some(AudioHub { stop, thread: Some(thread), tracks: names }))
+    Ok(Some(AudioHub { stop, thread: Some(thread), gain, tracks: names }))
 }
 
 struct Queue {
@@ -380,6 +428,14 @@ fn note_level(i: usize, samples: &[f32], now: Instant) {
     }
 }
 
+/// Индикатор уровня показывает сигнал с учётом усиления — оно сменилось.
+fn set_level_gains(sources: &[SourceDef]) {
+    let mut l = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    for (l, s) in l.iter_mut().zip(sources) {
+        l.gain = s.gain;
+    }
+}
+
 fn kind_name(k: &SourceKind) -> &'static str {
     match k {
         SourceKind::System => "system",
@@ -388,7 +444,7 @@ fn kind_name(k: &SourceKind) -> &'static str {
     }
 }
 
-fn mixer_loop(lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, t0: i64, out: Sender<(usize, AudioPacket)>, stop: Arc<AtomicBool>) {
+fn mixer_loop(mut lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, live_gain: &LiveGain, t0: i64, out: Sender<(usize, AudioPacket)>, stop: Arc<AtomicBool>) {
     {
         let now = Instant::now();
         *LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = lay
@@ -410,6 +466,7 @@ fn mixer_loop(lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, t0: i64,
     let mut agcs: Vec<Option<Agc>> = lay.sources.iter().map(|s| s.agc.then(Agc::new)).collect();
     // «Всё вместе» (система + микрофон): голос выравнивается по игре
     let mut voice: Vec<Option<crate::voicemix::VoiceMix>> = lay.tracks.iter().map(|t| (t.sources.len() == 2).then(crate::voicemix::VoiceMix::new)).collect();
+    let mut gain = live_gain.get();
     let mut packets = Vec::new();
     // сводка раз в 5 минут: какой звук на самом деле ушёл в каждую дорожку файла
     let mut report_at = Instant::now();
@@ -422,6 +479,12 @@ fn mixer_loop(lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, t0: i64,
         if let Some(i) = handles.iter().position(|h| h.is_finished()) {
             crate::util::log(format!("звук ({}): поток источника завершился", lay.sources[i].kind.describe()));
             break;
+        }
+        let now_gain = live_gain.get();
+        if now_gain != gain {
+            gain = now_gain;
+            apply_mic_gain(&mut lay.sources, &mut agcs, gain);
+            set_level_gains(&lay.sources);
         }
         // звук приходит без ожидания; таймаут — только когда все источники молчат
         match rx.recv_timeout(Duration::from_millis(50)) {
