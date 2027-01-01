@@ -594,6 +594,7 @@ function main() {
 
   function renderFooter() {
     const n = S.clips.length;
+    $(".storage").hidden = !n;
     $("#storage-count").textContent = `${n} ${plural(n, ["файл", "файла", "файлов"])}`;
     $("#storage-used").textContent = mb(S.clips.reduce((s, c) => s + c.size, 0));
   }
@@ -641,7 +642,18 @@ function main() {
     if (!list.length) {
       const e = document.createElement("div");
       e.className = "list-empty";
-      e.textContent = S.clips.length ? "Здесь пусто — смените фильтр" : "Сохранённые клипы появятся здесь";
+      e.textContent = S.clips.length ? "Ничего не нашлось" : ""; // клипов нет совсем — об этом сказано посередине окна
+      if (S.clips.length) {
+        const all = document.createElement("button");
+        all.className = "btn btn-ghost";
+        all.textContent = "Показать все";
+        all.onclick = () => {
+          S.game = null;
+          S.favOnly = false;
+          $('#clip-filter [data-f="all"]').click();
+        };
+        e.append(all);
+      }
       box.append(e);
       return;
     }
@@ -1092,6 +1104,7 @@ function main() {
   function workDone() {
     S.busy = false;
     updateExport();
+    mt.render(); // кнопки монтажа были выключены на время сохранения
     if (winHidden) parkMedia();
   }
 
@@ -1389,7 +1402,7 @@ function main() {
       d.className = "tick";
       d.style.left = `${tToX(t)}px`;
       d.textContent = fmt(t, 0);
-      if (t === 0) d.style.transform = "none";
+      if (t === 0) d.style.transform = "translateX(8px)"; // иначе его закрывает ползунок
       ruler.append(d);
     }
 
@@ -2226,7 +2239,7 @@ function main() {
       else if (S.t >= c.duration) { S.t = c.duration; setPlaying(false); }
       updateAll();
     }
-    if (c && c.demo && c.kind === "video") api.drawDemo(vctx, vc.width, vc.height, S.t, c);
+    if (c && c.demo) api.drawDemo(vctx, vc.width, vc.height, c.kind === "video" ? S.t : 10, c);
     if (MODE === "browser") drawGameBg(now);
     if (MODE === "browser" || S.playing) requestAnimationFrame(frame);
     else frameOn = false;
@@ -2331,8 +2344,8 @@ function main() {
     });
     if (s.micDevice && !mics.some((m) => m.id === s.micDevice)) {
       // выбранного микрофона сейчас нет — показываем, какой это был, а не пустую строку
-      const name = s.micName || "выбранный микрофон";
-      micSel.append(new Option(S.mics ? `Не найден: ${name}` : name, s.micDevice));
+      const name = micShort(s.micName || "Выбранный микрофон");
+      micSel.append(new Option(S.mics ? `${name} — не найден` : name, s.micDevice));
     }
     micSel.value = s.micDevice || "";
     micSel.disabled = !s.mic;
@@ -2579,6 +2592,7 @@ function main() {
   }
 
   /// Беда с микрофоном: выбранного нет и пишется другой (substitute) или не пишется никакой (missing).
+  const micShort = (name) => name.replace(/^(?:Микрофон|Microphone) \((.+)\)$/, "$1"); // «Микрофон (fifine)» → «fifine»
   function micTrouble() {
     const m = S.state.micState || S.micState;
     return m && m.state !== "ok" && S.state.settings.mic ? m : null;
@@ -2592,7 +2606,7 @@ function main() {
     micTold = now;
     // когда голоса нет совсем, об этом говорит плашка — она не уходит сама
     if (m && m.state === "substitute") {
-      toast("Микрофон не найден", m.name ? `Пишется «${m.name}»` : "Пишется другой", "error", { label: "Выбрать", run: () => openSettings("audio") });
+      toast("Микрофон не найден", m.name ? `Пишется «${micShort(m.name)}»` : "Пишется другой", "error", { label: "Выбрать", run: () => openSettings("audio") });
     } else if (!m && before) toast("Микрофон снова пишется", "", "check");
   }
   api.on("mic-state", (m) => {
@@ -2625,7 +2639,7 @@ function main() {
         (warn = true), (fix = true);
     else if (!S.state.recording) hint = "Запись буфера выключена";
     else if (trouble && trouble.state === "missing") (hint = "Микрофон не отвечает, голос не пишется"), (warn = true);
-    else if (trouble) (hint = `Пишется «${trouble.name || "другой микрофон"}»`), (tip = "Выбранный микрофон не найден"), (warn = true);
+    else if (trouble) (hint = `Пишется «${micShort(trouble.name || "другой микрофон")}»`), (tip = "Выбранный микрофон не найден"), (warn = true);
     else if (m && m.muted) (hint = "Микрофон выключен в Windows"), (tip = "Параметры → Звук → Ввод"), (warn = true);
     else if (lost)
       (hint = "В запись идёт тишина. Выберите микрофон заново"),

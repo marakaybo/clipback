@@ -206,6 +206,8 @@
     const redoBtn = tools.querySelector(".mt-redo");
     const prompt = tools.querySelector(".mt-prompt");
     const hint = tools.querySelector(".mt-hint");
+    const keysBox = tools.querySelector(".mt-keys");
+    addEventListener("pointerdown", (e) => !keysBox.contains(e.target) && (keysBox.open = false), true);
     const preview = document.createElement("section");
     preview.className = "mt-preview field";
     preview.hidden = true;
