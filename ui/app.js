@@ -27,12 +27,13 @@ function mb(bytes) {
 // Буфер повтора живёт в памяти: оценка размера и предупреждение, если он займёт
 // больше четверти памяти компьютера (игре самой нужна память). Звук — 160 кбит/с на дорожку.
 const RAM_SHARE = 0.25;
-function bufferMem(mbps, minutes, tracks, total) {
-  const bytes = ((mbps * 1e6 + tracks * 160000) / 8) * minutes * 60;
+// Кодировщик в сложных сценах поднимается до peak × средний битрейт — считаем по верхней границе.
+function bufferMem(mbps, minutes, tracks, total, peak = 1.5) {
+  const bytes = ((mbps * peak * 1e6 + tracks * 160000) / 8) * minutes * 60;
   const warn = !!total && bytes > total * RAM_SHARE;
   const text = warn
-    ? `≈ ${mb(bytes)} памяти — много для этого ПК (${Math.round(total / 2 ** 30)} ГБ), игре может не хватить. Уменьшите длину или качество`
-    : `≈ ${mb(bytes)} памяти`;
+    ? `до ${mb(bytes)} памяти — много для этого ПК (${Math.round(total / 2 ** 30)} ГБ)`
+    : `до ${mb(bytes)} памяти`;
   return { bytes, warn, text };
 }
 
@@ -290,7 +291,7 @@ function main() {
     $("#status").classList.toggle("off", !st.recording && !st.starting);
     $("#source-label").textContent = st.capture ? `${st.capture.width}×${st.capture.height} · ${st.capture.fps} к/с` : "";
     $("#btn-save-replay").disabled = !st.recording;
-    $("#btn-save-replay").title = `Сохранить последние ${fmt(s.bufferMinutes * 60, 0)} (${s.hotkeySave})`;
+    $("#btn-save-replay").title = `Сохранить последние ${fmt(s.bufferMinutes * 60, 0)} (${s.hotkeySave})` + (s.hotkeySaveShort ? `\nТолько последние 30 с — ${s.hotkeySaveShort}` : "");
     $("#btn-screenshot-live").title = `Скриншот экрана (${s.hotkeyScreenshot})`;
     renderRecord();
     $("#empty-hint").textContent = `Нажмите ${s.hotkeySave} в игре — сохранятся последние ${fmtMinutes(s.bufferMinutes)}. Открыть Clipback поверх игры — ${s.hotkeyOverlay}.`;
@@ -348,6 +349,12 @@ function main() {
       action.hidden = false;
       action.textContent = "Настройки";
       action.onclick = () => openSettings("storage");
+    } else if ((micTrouble() || {}).state === "missing") {
+      banner.hidden = false;
+      $("#banner-text").textContent = "Микрофон не отвечает — голос не попадает в клипы";
+      action.hidden = false;
+      action.textContent = "Выбрать";
+      action.onclick = () => openSettings("audio");
     } else if (st.hotkeyErrors && st.hotkeyErrors.length) {
       banner.hidden = false;
       $("#banner-text").textContent = `Клавиша не работает: ${st.hotkeyErrors.join("; ")}`;
@@ -2284,9 +2291,10 @@ function main() {
 
   function showBufMem(s, minutes) {
     const tracks = (S.state.capture && S.state.capture.audio && S.state.capture.audio.length) || 1;
-    const m = bufferMem(bitrate(s), minutes, tracks, S.state.memTotal);
+    const m = bufferMem(bitrate(s), minutes, tracks, S.state.memTotal, S.state.peakRatio || undefined);
     const el = $("#buf-mem");
     el.textContent = m.text;
+    el.title = m.warn ? "Игре может не хватить памяти. Уменьшите длину или качество" : "";
     el.classList.toggle("warn-text", m.warn);
   }
 
@@ -2331,6 +2339,11 @@ function main() {
       o.value = mics[i].id;
       o.textContent = mics[i].name + (mics[i].isDefault ? " — основной в Windows" : "");
     });
+    if (s.micDevice && !mics.some((m) => m.id === s.micDevice)) {
+      // выбранного микрофона сейчас нет — показываем, какой это был, а не пустую строку
+      const name = s.micName || "выбранный микрофон";
+      micSel.append(new Option(S.mics ? `Не найден: ${name}` : name, s.micDevice));
+    }
     micSel.value = s.micDevice || "";
     micSel.disabled = !s.mic;
     $("#set-mic-gain").value = Math.round(s.micGain * 100);
@@ -2357,7 +2370,10 @@ function main() {
     $$("#set-shot-format .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.v === s.screenshotFormat));
     $("#about-kind").textContent = st.portable ? "portable-версия" : "установленная версия";
     renderUpdate();
-    $$(".keybind").forEach((k) => { if (!k.classList.contains("listening")) k.textContent = s[k.dataset.key]; });
+    $$(".keybind").forEach((k) => { if (!k.classList.contains("listening")) k.textContent = s[k.dataset.key] || "Выключено"; });
+    // настройки может ещё не быть: ядро старше интерфейса
+    $("#row-save-short").hidden = s.hotkeySaveShort === undefined;
+    $("#save-short-off").hidden = !s.hotkeySaveShort;
     const sel = $("#set-monitor");
     const mons = S.monitors.length ? S.monitors : [{ index: s.monitor, name: `Монитор ${s.monitor + 1}`, width: 0, height: 0 }];
     sel.innerHTML = mons.map((m) => `<option value="${m.index}">${m.index + 1}: ${m.name}${m.width ? ` · ${m.width}×${m.height}` : ""}</option>`).join("");
@@ -2530,7 +2546,7 @@ function main() {
     renderUpdate();
     // проверка идёт каждые 6 часов, а окно открывают заново: об одной версии — не чаще раза в сутки
     const told = (localStorageGet("clipback.updateTold") || "").split(" ");
-    if (MODE !== "window" || winHidden || (told[0] === info.version && Date.now() - told[1] < 864e5)) return;
+    if (MODE !== "window" || winHidden || info.announced || (told[0] === info.version && Date.now() - told[1] < 864e5)) return;
     localStorageSet("clipback.updateTold", `${info.version} ${Date.now()}`);
     toast(`Доступна версия ${info.version}`, "", "info", { label: "Обновить", run: () => openSettings("app") });
   }
@@ -2552,14 +2568,50 @@ function main() {
   $$("#set-audio-mode .seg-btn").forEach((b) => b.addEventListener("click", () => saveSettings({ audioMode: b.dataset.v })));
   $("#set-system-audio").addEventListener("change", (e) => saveSettings({ systemAudio: e.target.checked }));
   $("#set-mic").addEventListener("change", (e) => saveSettings({ mic: e.target.checked }));
-  $("#set-mic-device").addEventListener("change", (e) => saveSettings({ micDevice: e.target.value || null }));
+  $("#set-mic-device").addEventListener("change", (e) => {
+    const m = (S.mics || []).find((x) => x.id === e.target.value);
+    S.micState = S.state.micState = null; // о новом микрофоне ядро скажет само
+    saveSettings({ micDevice: e.target.value || null, micName: m ? m.name : null });
+  });
   $("#set-mic-gain").addEventListener("input", (e) => ($("#set-mic-gain-val").textContent = `×${(e.target.value / 100).toFixed(2).replace(/\.?0+$/, "")}`));
   $("#set-mic-gain").addEventListener("change", (e) => saveSettings({ micGain: e.target.value / 100 }));
 
   function refreshMics() {
     api.call("mic_blocked").then((b) => { S.micBlocked = !!b; renderMicHint(); }).catch(() => {});
-    return api.call("list_mics").then((m) => { S.mics = m; fillSettings(); }).catch(() => {});
+    return api.call("list_mics").then((list) => {
+      S.mics = list;
+      fillSettings();
+      // имя нужно ядру, чтобы узнать микрофон под новым номером; в старых настройках его ещё нет
+      const s = S.state.settings;
+      const m = s.micName === null && list.find((x) => x.id === s.micDevice);
+      if (m) saveSettings({ micName: m.name });
+    }).catch(() => {});
   }
+
+  /// Беда с микрофоном: выбранного нет и пишется другой (substitute) или не пишется никакой (missing).
+  function micTrouble() {
+    const m = S.state.micState || S.micState;
+    return m && m.state !== "ok" && S.state.settings.mic ? m : null;
+  }
+  let micTold = "";
+  function tellMic() {
+    const m = micTrouble();
+    const now = m ? `${m.state}|${m.name || ""}` : "";
+    if (winHidden || now === micTold) return;
+    const before = micTold;
+    micTold = now;
+    // когда голоса нет совсем, об этом говорит плашка — она не уходит сама
+    if (m && m.state === "substitute") {
+      toast("Микрофон не найден", m.name ? `Пишется «${m.name}»` : "Пишется другой", "error", { label: "Выбрать", run: () => openSettings("audio") });
+    } else if (!m && before) toast("Микрофон снова пишется", "", "check");
+  }
+  api.on("mic-state", (m) => {
+    S.micState = m;
+    if (!S.state) return;
+    S.state.micState = m;
+    renderState();
+    tellMic();
+  });
 
   function currentMic() {
     const s = S.state && S.state.settings;
@@ -2573,6 +2625,7 @@ function main() {
     const m = currentMic();
     let hint = "", tip = ""; // tip — что делать, подробно
     let warn = false;
+    const trouble = micTrouble();
     const lost = S.micLost >= 3; // Windows слышит, а в запись идут нули
     let fix = false;
     if (!s.mic) hint = "";
@@ -2581,6 +2634,8 @@ function main() {
         (tip = "Включите «Разрешить классическим приложениям доступ к микрофону»"),
         (warn = true), (fix = true);
     else if (!S.state.recording) hint = "Запись буфера выключена";
+    else if (trouble && trouble.state === "missing") (hint = "Микрофон не отвечает, голос не пишется"), (warn = true);
+    else if (trouble) (hint = `Пишется «${trouble.name || "другой микрофон"}»`), (tip = "Выбранный микрофон не найден"), (warn = true);
     else if (m && m.muted) (hint = "Микрофон выключен в Windows"), (tip = "Параметры → Звук → Ввод"), (warn = true);
     else if (lost)
       (hint = "В запись идёт тишина. Выберите микрофон заново"),
@@ -2721,11 +2776,12 @@ function main() {
     const combo = [...mods, key].join("+");
     const field = capturing.dataset.key;
     const s = S.state.settings;
-    const clash = ["hotkeyOverlay", "hotkeySave", "hotkeyScreenshot", "hotkeyRecord"].find((k) => k !== field && s[k].toLowerCase() === combo.toLowerCase());
+    const clash = $$(".keybind").find((k) => k.dataset.key !== field && (s[k.dataset.key] || "").toLowerCase() === combo.toLowerCase());
     stopKeyCapture();
-    if (clash) return toast("Сочетание уже занято", `${combo} используется для другого действия`, "error");
+    if (clash) return toast("Сочетание уже занято", `${combo} — «${clash.closest(".opt").querySelector("b").textContent}»`, "error");
     saveSettings({ [field]: combo });
   }
+  $("#save-short-off").onclick = () => saveSettings({ hotkeySaveShort: "" });
   function stopKeyCapture() {
     if (!capturing) return;
     capturing.classList.remove("listening");
@@ -2846,6 +2902,7 @@ function main() {
     renderState(true);
     syncMeter();
     if (upd.state === "available") updateFound(upd.info); // нашлось, пока окно было спрятано
+    tellMic();
     if (clipsDirty) loadClips().catch(() => {}).finally(unparkMedia);
     else unparkMedia();
     resumeThumbs();

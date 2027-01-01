@@ -675,7 +675,7 @@ input[type=range]:disabled { opacity: var(--disabled); cursor: default; }
 .opt small { color: var(--text-3); font-size: var(--fs-sm); }
 .opt small.path { word-break: break-all; user-select: text; }
 .opt select { width: 240px; flex: none; }
-.row-btns { display: flex; gap: 6px; flex: none; }
+.row-btns { display: flex; align-items: center; gap: 6px; flex: none; }
 .range-wrap { display: flex; align-items: center; gap: 10px; flex: none; }
 .range-wrap input { width: 150px; }
 .range-wrap .mono { width: 54px; text-align: right; }
