@@ -4,6 +4,7 @@
 //! Здесь же общая «Отмена» долгих сохранений и ход работы для интерфейса.
 
 use crate::{blocking, checked_path, clips, clips_changed, inherit_hidden, log, out_dir, storage, winutil, Res};
+use clipback_core::media::ExportAudio;
 use clipback_core::{mux, util};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -180,6 +181,145 @@ pub async fn copy_clip(app: AppHandle, path: String, audio_keep: Option<Vec<usiz
     .await
 }
 
+// ---------- отрезок или монтаж для отправки ----------
+
+/// Что вырезать для отправки: куски клипа, дорожки с громкостью и качество (None — как есть).
+#[derive(Clone, Copy)]
+struct Cut<'a> {
+    pieces: &'a [(f64, f64)],
+    keep: Option<&'a [usize]>,
+    gains: Option<&'a [f32]>,
+    quality: Option<&'a str>,
+}
+
+impl Cut<'_> {
+    fn key(&self, p: &Path) -> String {
+        let mut h = std::hash::DefaultHasher::new();
+        share_key(p, self.keep, self.gains).hash(&mut h);
+        self.pieces.iter().map(|(s, e)| (s.to_bits(), e.to_bits())).collect::<Vec<_>>().hash(&mut h);
+        self.quality.hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+
+    /// Имя — как у сохранённого отрезка: если файл бросят в папку с оригиналом,
+    /// проводник не предложит заменить им сам клип.
+    fn path(&self, root: &Path, p: &Path) -> Option<PathBuf> {
+        let what = if self.pieces.len() > 1 { "монтаж" } else { "отрезок" };
+        let name = format!("{} ({what}).mp4", p.file_stem()?.to_string_lossy());
+        Some(root.join(self.key(p)).join(name))
+    }
+
+    fn check(&self) -> Res<()> {
+        if self.pieces.is_empty() {
+            return Err("нечего копировать: не выбран ни один кусок".into());
+        }
+        if self.pieces.iter().any(|(s, e)| !s.is_finite() || !e.is_finite() || e <= s) {
+            return Err("конец отрезка раньше начала".into());
+        }
+        Ok(())
+    }
+
+    fn save(&self, p: &Path, dst: &Path, progress: &mut dyn FnMut(f64)) -> anyhow::Result<()> {
+        // одна дорожка: плееры и мессенджеры играют только первую
+        let audio = ExportAudio { keep: self.keep, gains: self.gains, mixdown: true };
+        match self.pieces {
+            [(start, end)] => clips::trim_into(p, dst, *start, *end, audio, self.quality, progress, &CANCEL).map(|_| ()),
+            many => crate::montage::save(p, dst, many, audio, self.quality, progress).map(|_| ()),
+        }
+    }
+}
+
+/// Вырезать во временную папку `root` (или взять уже готовый файл, если ничего не менялось).
+fn share_cut(root: &Path, p: &Path, cut: &Cut, progress: &mut dyn FnMut(f64)) -> Res<PathBuf> {
+    if !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) {
+        return Err("отрезок можно вырезать только из видео".into());
+    }
+    cut.check()?;
+    let _guard = SHARE_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let dst = cut.path(root, p).ok_or("нет имени файла")?;
+    if dst.exists() {
+        return Ok(dst);
+    }
+    let dir = dst.parent().ok_or("нет папки")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{e:#}"))?;
+    let fail = |e: String| {
+        let _ = std::fs::remove_dir_all(dir);
+        e
+    };
+    let secs: f64 = cut.pieces.iter().map(|(s, e)| e - s).sum();
+    // вдвое: пока оглавление переставляется в начало, на диске лежат обе копии
+    let expected = storage::trim_expected_for(p, 0.0, secs, cut.quality).saturating_mul(2);
+    if !storage::enough_space(winutil::free_space(dir), expected) {
+        return Err(fail(format!("Мало места на диске {} для копии", storage::drive_name(dir))));
+    }
+    CANCEL.store(false, Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    cut.save(p, &dst, progress).map_err(|e| {
+        let e = format!("{e:#}");
+        if e != "отменено" {
+            log(format!("отрезок для отправки: {e}"));
+        }
+        fail(e)
+    })?;
+    log(format!(
+        "отрезок для отправки ({} шт., {secs:.1} с, качество {}) за {:.1} с: {}",
+        cut.pieces.len(),
+        cut.quality.unwrap_or("оригинал"),
+        t.elapsed().as_secs_f64(),
+        dst.display()
+    ));
+    clean_dir(root, SHARE_MAX, Some(&dst));
+    Ok(dst)
+}
+
+async fn cut_for_sharing(
+    app: AppHandle,
+    path: String,
+    pieces: Vec<(f64, f64)>,
+    keep: Option<Vec<usize>>,
+    gains: Option<Vec<f32>>,
+    quality: Option<String>,
+    clipboard: bool,
+) -> Res<String> {
+    let p = checked_path(&app, &path)?;
+    blocking(move || {
+        let cut = Cut { pieces: &pieces, keep: keep.as_deref(), gains: gains.as_deref(), quality: quality.as_deref().filter(|q| *q != "original") };
+        let f = share_cut(&share_dir(), &p, &cut, &mut progress(&app))?;
+        if clipboard {
+            winutil::copy_file_to_clipboard(&f).map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(f.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+/// «Копировать» с выделением: вырезанный отрезок (один кусок) или монтаж (несколько) — в буфер
+/// обмена файлом с одной дорожкой. В папке клипов ничего не появляется. Возвращает путь к файлу.
+#[tauri::command]
+pub async fn copy_trim(
+    app: AppHandle,
+    path: String,
+    pieces: Vec<(f64, f64)>,
+    audio_keep: Option<Vec<usize>>,
+    audio_gains: Option<Vec<f32>>,
+    quality: Option<String>,
+) -> Res<String> {
+    cut_for_sharing(app, path, pieces, audio_keep, audio_gains, quality, true).await
+}
+
+/// То же без буфера обмена — для перетаскивания в другую программу (`start_drag`).
+#[tauri::command]
+pub async fn share_trim(
+    app: AppHandle,
+    path: String,
+    pieces: Vec<(f64, f64)>,
+    audio_keep: Option<Vec<usize>>,
+    audio_gains: Option<Vec<f32>>,
+    quality: Option<String>,
+) -> Res<String> {
+    cut_for_sharing(app, path, pieces, audio_keep, audio_gains, quality, false).await
+}
+
 // ---------- дорожки для плеера ----------
 
 /// Звуковые дорожки клипа отдельными файлами: `<video>` играет только первую, а плеер
@@ -242,6 +382,117 @@ mod tests {
         let p = share_path(&a, None, None).unwrap();
         assert_eq!(p.file_name().unwrap(), "a.mp4", "получатель видит имя оригинала");
         assert!(p.starts_with(share_dir()));
+    }
+
+    #[test]
+    fn cut_copy_is_keyed_by_pieces_and_quality() {
+        let p = Path::new("G:\\Клипы\\Battlefield 6.mp4");
+        let whole = Cut { pieces: &[(1.0, 5.0)], keep: None, gains: None, quality: None };
+        let k = whole.key(p);
+        assert_eq!(k, Cut { ..whole }.key(p), "тот же отрезок — готовый файл");
+        assert_ne!(k, share_key(p, None, None), "отрезок — не копия всего клипа");
+        for other in [
+            Cut { pieces: &[(1.0, 5.1)], ..whole },
+            Cut { pieces: &[(1.0, 2.0), (3.0, 5.0)], ..whole },
+            Cut { quality: Some("discord:10"), ..whole },
+            Cut { keep: Some(&[0]), ..whole },
+            Cut { gains: Some(&[0.5]), ..whole },
+        ] {
+            assert_ne!(k, other.key(p), "{:?} {:?}", other.pieces, other.quality);
+        }
+        // куски не склеиваются в одинаковый набор чисел
+        assert_ne!(Cut { pieces: &[(1.0, 2.0), (3.0, 4.0)], ..whole }.key(p), Cut { pieces: &[(1.0, 2.0), (3.0, 4.5)], ..whole }.key(p));
+
+        let name = |c: &Cut| c.path(&share_dir(), p).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(&whole), "Battlefield 6 (отрезок).mp4");
+        assert_eq!(name(&Cut { pieces: &[(1.0, 2.0), (3.0, 4.0)], ..whole }), "Battlefield 6 (монтаж).mp4");
+        assert!(whole.path(&share_dir(), p).unwrap().starts_with(share_dir()));
+    }
+
+    /// Клип на 4 с с двумя дорожками в своей временной папке: (папка, клип, корень для копий).
+    fn cut_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("clipback-cut-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, root) = (dir.join("игра.mp4"), dir.join("share"));
+        let fixture = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4", "-f", "lavfi", "-i", "sine=440:r=48000:d=4"])
+            .args(["-f", "lavfi", "-i", "sine=660:r=48000:d=4", "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-bf", "0"])
+            .args(["-g", "30", "-c:a", "aac", "-ac", "2"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(fixture.status.success(), "{}", String::from_utf8_lossy(&fixture.stderr));
+        mux::write_track_names(&src, &["Микрофон".into(), "Discord".into()]).unwrap();
+        (dir, src, root)
+    }
+
+    /// Копия готова: одна дорожка, 2 с, оглавление в начале, рядом ничего лишнего, второй раз не режется.
+    fn check_cut(root: &Path, src: &Path, cut: &Cut) {
+        let mut last = 0.0;
+        let f = share_cut(root, src, cut, &mut |x| {
+            assert!(x >= last, "ход работы пошёл назад");
+            last = x;
+        })
+        .unwrap();
+        assert_eq!(last, 1.0);
+        let info = mux::clip_info(&f).unwrap();
+        assert_eq!(info.audio_tracks, 1, "{f:?}");
+        assert!((info.duration - 2.0).abs() < 0.1, "{}", info.duration);
+        let b = std::fs::read(&f).unwrap();
+        let at = |tag: &[u8]| b.windows(4).position(|w| w == tag).unwrap();
+        assert!(at(b"moov") < at(b"mdat"), "оглавление не в начале: {f:?}");
+        assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1, "остались временные файлы");
+        assert_eq!(share_cut(root, src, cut, &mut |_| panic!("вырезано заново")).unwrap(), f);
+    }
+
+    /// Отмена на полпути: ни файла, ни папки.
+    fn check_cancel(root: &Path, src: &Path, cut: &Cut) {
+        let e = share_cut(root, src, cut, &mut |_| cancel_export()).unwrap_err();
+        CANCEL.store(false, Ordering::SeqCst);
+        assert_eq!(e, "отменено");
+        assert!(!cut.path(root, src).unwrap().parent().unwrap().exists());
+    }
+
+    /// Без перекодирования видео — видеокарта не нужна.
+    #[test]
+    #[ignore = "нужен ffmpeg"]
+    fn plain_cut_for_sharing() {
+        let (dir, src, root) = cut_fixture("plain");
+        let original = std::fs::read(&src).unwrap();
+        let cut = Cut { pieces: &[(1.0, 3.0)], keep: None, gains: None, quality: None };
+        check_cut(&root, &src, &cut);
+        check_cancel(&root, &src, &Cut { pieces: &[(0.0, 3.5)], ..cut });
+        assert_eq!(std::fs::read(&src).unwrap(), original, "исходник не тронут");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "нужны ffmpeg и аппаратный кодировщик"]
+    fn montage_cut_for_sharing() {
+        let (dir, src, root) = cut_fixture("montage");
+        check_cut(&root, &src, &Cut { pieces: &[(0.0, 1.0), (2.0, 3.0)], keep: None, gains: None, quality: Some("low") });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Отмена посреди кодирования. До исправления в `core` изредка роняет весь процесс:
+    /// `Encoder::drop` отпускает кодировщик NVIDIA, когда в нём ещё есть кадры, и его отложенный
+    /// вызов попадает в освобождённую память (nvEncMFTH264x → RtlEnterCriticalSection).
+    /// Проверка исправления — несколько десятков запусков подряд.
+    #[test]
+    #[ignore = "нужны ffmpeg и аппаратный кодировщик; падает, пока не исправлен core"]
+    fn cancel_while_encoding() {
+        let (dir, src, root) = cut_fixture("cancel");
+        check_cancel(&root, &src, &Cut { pieces: &[(0.0, 3.5)], keep: None, gains: None, quality: Some("low") });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bad_pieces_are_refused() {
+        let cut = |pieces| Cut { pieces, keep: None, gains: None, quality: None };
+        assert!(cut(&[(0.0, 1.0)]).check().is_ok());
+        assert!(cut(&[]).check().is_err());
+        assert!(cut(&[(2.0, 1.0)]).check().is_err());
+        assert!(cut(&[(0.0, 1.0), (f64::NAN, 2.0)]).check().is_err());
     }
 
     #[test]

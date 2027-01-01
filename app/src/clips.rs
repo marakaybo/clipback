@@ -2,10 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use clipback_core::media::{transcode_with_audio, ExportAudio, Quality};
-use clipback_core::{mux, shot, util};
+use clipback_core::{montage, mux, shot, util};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -175,7 +175,10 @@ pub fn stale_parts(dir: &Path, older_than: std::time::Duration) -> Vec<PathBuf> 
     top.iter()
         .cloned()
         .chain(nested)
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("part")))
+        .filter(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            [".part", ".cut.tmp", ".size.tmp"].iter().any(|e| name.ends_with(e))
+        })
         .filter(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= older_than))
         .collect()
 }
@@ -263,15 +266,61 @@ pub fn trim(
         let dir = p.parent().context("нет папки")?;
         util::unique_path(dir, &format!("{stem} (отрезок)"), "mp4")
     };
+    trim_into(p, &dst, start, end, audio, quality, progress, cancel)
+}
+
+/// То же, но в указанный файл (он может быть и самим исходником).
+#[allow(clippy::too_many_arguments)]
+pub fn trim_into(
+    p: &Path,
+    dst: &Path,
+    start: f64,
+    end: f64,
+    audio: ExportAudio<'_>,
+    quality: Option<&str>,
+    progress: &mut dyn FnMut(f64),
+    cancel: &AtomicBool,
+) -> Result<TrimOut> {
     // «discord:20» — уложить в 20 МБ
     if let Some(mb) = quality.and_then(|q| q.strip_prefix("discord:")).and_then(|v| v.parse::<u64>().ok()) {
-        return trim_to_size(p, &dst, start, end, ExportAudio { mixdown: true, ..audio }, mb.clamp(1, 10_000) * 1_000_000, progress, cancel);
+        return trim_to_size(p, dst, start, end, ExportAudio { mixdown: true, ..audio }, mb.clamp(1, 10_000) * 1_000_000, progress, cancel);
     }
-    let r = match quality.and_then(Quality::preset) {
-        Some(q) => transcode_with_audio(p, &dst, start, end, audio, &q, progress, cancel)?,
-        None => mux::trim_with_audio(p, &dst, start, end, audio, progress, cancel)?,
-    };
-    Ok(TrimOut { clip: entry(&dst)?, start: r.start, end: r.end })
+    let tmp = dst.with_extension("cut.tmp");
+    let result = (|| {
+        let mut part = |f: f64| progress(f * 0.95);
+        let r = match quality.and_then(Quality::preset) {
+            Some(q) => transcode_with_audio(p, &tmp, start, end, audio, &q, &mut part, cancel)?,
+            None => mux::trim_with_audio(p, &tmp, start, end, audio, &mut part, cancel)?,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            bail!("отменено");
+        }
+        publish(&tmp, dst)?;
+        Ok(TrimOut { clip: entry(dst)?, start: r.start, end: r.end })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    } else {
+        progress(1.0);
+    }
+    result
+}
+
+/// Готовый файл — на место, с оглавлением в начале: тогда получатель смотрит видео, не дожидаясь
+/// загрузки до конца. Не вышло переставить (нет места на вторую копию) — кладём как есть.
+fn publish(tmp: &Path, dst: &Path) -> Result<()> {
+    let fast = dst.with_extension("fs.part");
+    match montage::faststart(tmp, &fast) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            mux::finish(&fast, dst, Ok(()))
+        }
+        Err(e) => {
+            crate::log(format!("оглавление в начало не переставлено: {e:#}"));
+            let _ = std::fs::remove_file(&fast);
+            mux::finish(tmp, dst, Ok(()))
+        }
+    }
 }
 
 /// Сохранить отрезок так, чтобы файл был не больше `limit` байт (для Discord и мессенджеров).
@@ -299,7 +348,7 @@ fn trim_to_size(
             let r = transcode_with_audio(p, &tmp, start, end, audio, &q, progress, cancel)?;
             let size = std::fs::metadata(&tmp)?.len();
             if size <= limit || attempt == 2 {
-                mux::finish(&tmp, dst, Ok(()))?;
+                publish(&tmp, dst)?;
                 return Ok(TrimOut { clip: entry(dst)?, start: r.start, end: r.end });
             }
             squeeze *= limit as f64 / size as f64 * 0.95;

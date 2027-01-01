@@ -132,7 +132,7 @@ pub fn set_visible(on: bool) {
     }
 }
 
-/// Окна самого Clipback (оверлей, уведомления) не должны попадать в запись и скриншоты.
+/// Окна самого Clipback (оверлей) не должны попадать в запись и скриншоты.
 pub fn exclude_from_capture(hwnd: isize) {
     unsafe {
         let _ = SetWindowDisplayAffinity(HWND(hwnd as _), WDA_EXCLUDEFROMCAPTURE);

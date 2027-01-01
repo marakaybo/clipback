@@ -5,6 +5,8 @@ mod clips;
 mod export;
 mod indicator;
 mod library;
+mod main_window;
+mod mic;
 mod montage;
 mod nvidia;
 mod power;
@@ -15,12 +17,14 @@ mod replay_stage_bench;
 mod settings;
 mod sound;
 mod storage;
+mod toast;
 mod trash;
 mod update;
 mod widgets;
 mod winutil;
 
 use base64::Engine;
+use clipback_core::encoder::PEAK_RATIO;
 use clipback_core::{gpu, util, Command, Config, Event, Recorder};
 use serde::Serialize;
 use settings::Settings;
@@ -38,10 +42,15 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 // ---------- состояние ----------
 
+/// Сколько секунд сохраняет клавиша «последние 30 секунд».
+const SHORT_SECS: u32 = 30;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Overlay,
     Save,
+    /// Последние `SHORT_SECS` секунд.
+    SaveShort,
     Screenshot,
     Record,
 }
@@ -93,6 +102,7 @@ struct Inner {
     capture_blocked: Option<BlockedGame>,
     /// О каких играх уже показали уведомление — не чаще раза за запуск программы.
     blocked_toasted: std::collections::HashSet<String>,
+    mic: mic::Watch,
     last_game: Option<String>,
     hotkeys: Vec<(Shortcut, Action)>,
     hotkey_errors: Vec<String>,
@@ -112,7 +122,6 @@ struct AppState {
     settings_path: PathBuf,
     /// Номер текущего запуска записи — события от старого рекордера игнорируются.
     generation: AtomicU64,
-    toast_seq: AtomicU64,
     overlay_seq: AtomicU64,
     /// Форма волны клипов: путь+время изменения -> пики дорожек.
     peaks: Mutex<std::collections::HashMap<String, Vec<Vec<f32>>>>,
@@ -126,6 +135,24 @@ struct AppState {
     stopper: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+impl AppState {
+    fn new(settings: Settings, cfg_dir: &Path) -> Self {
+        AppState {
+            inner: Mutex::new(Inner { settings, ..Default::default() }),
+            settings_path: cfg_dir.join("settings.json"),
+            generation: AtomicU64::new(0),
+            overlay_seq: AtomicU64::new(0),
+            peaks: Mutex::new(Default::default()),
+            rec_item: Mutex::new(None),
+            record_item: Mutex::new(None),
+            favorites: Mutex::new(library::Favorites::load(cfg_dir.join("favorites.json"))),
+            hidden: Mutex::new(library::Favorites::load(cfg_dir.join("hidden.json"))),
+            trash: trash::Trash::default(),
+            stopper: Mutex::new(None),
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct StateDto {
@@ -135,6 +162,8 @@ struct StateDto {
     status: Option<LiveStatus>,
     error: Option<String>,
     capture_blocked: Option<BlockedGame>,
+    /// Что с микрофоном в записи; None — захват не идёт или ядро ещё не сказало.
+    mic_state: Option<mic::Mic>,
     last_game: Option<String>,
     hotkey_errors: Vec<String>,
     record_started: Option<u64>,
@@ -144,6 +173,8 @@ struct StateDto {
     folder_problem: Option<String>,
     /// Оперативной памяти в компьютере (байты) — для оценки буфера в настройках.
     mem_total: Option<u64>,
+    /// Во сколько раз битрейт в тяжёлых сценах выше заданного — для оценки размера буфера.
+    peak_ratio: f64,
     settings: Settings,
     version: &'static str,
     portable: bool,
@@ -157,12 +188,14 @@ fn dto(i: &Inner) -> StateDto {
         status: i.status.clone(),
         error: i.error.clone(),
         capture_blocked: i.capture_blocked.clone(),
+        mic_state: i.mic.now().cloned(),
         last_game: i.last_game.clone(),
         hotkey_errors: i.hotkey_errors.clone(),
         record_started: i.record_started,
         disk_free: storage::cached_free(&i.settings.out_dir),
         folder_problem: storage::problem_text(i.settings.fast_replay),
         mem_total: storage::ram_total(),
+        peak_ratio: PEAK_RATIO,
         settings: i.settings.clone(),
         version: env!("CARGO_PKG_VERSION"),
         portable: update::is_portable(),
@@ -261,7 +294,7 @@ fn capture_config(s: &Settings) -> Config {
         out_dir: s.out_dir.clone(),
         max_height: s.max_height,
         audio: s.audio_config(),
-        mic_name: None,
+        mic_name: s.mic_name.clone(),
         cursor: s.record_cursor,
     }
 }
@@ -397,6 +430,7 @@ fn stop_recording_inner(app: &AppHandle, wait: bool) {
         let mut i = lock(app);
         i.status = None;
         i.capture_blocked = None;
+        i.mic.stopped();
         i.record_started = None;
         i.start_pending = false;
         let rec = i.recorder.take();
@@ -542,6 +576,7 @@ fn forward_events(app: AppHandle, events: mpsc::Receiver<Event>, generation: u64
                     i.error = Some(message.clone());
                     i.status = None;
                     i.capture_blocked = None;
+                    i.mic.stopped();
                     i.record_started = None;
                     i.recorder.take()
                 };
@@ -552,7 +587,7 @@ fn forward_events(app: AppHandle, events: mpsc::Receiver<Event>, generation: u64
                 retry_recording_later(&app, generation);
                 return;
             }
-            Event::MicState { .. } => {}
+            Event::MicState { state, name } => mic_state(&app, mic::Mic { state, name }),
             Event::Started { .. } => {}
         }
     }
@@ -565,6 +600,7 @@ fn forward_events(app: AppHandle, events: mpsc::Receiver<Event>, generation: u64
             i.error = Some("поток захвата неожиданно завершился".into());
             i.status = None;
             i.capture_blocked = None;
+            i.mic.stopped();
             i.record_started = None;
             i.recorder.take()
         };
@@ -636,6 +672,21 @@ fn toggle_record(app: &AppHandle) {
     }
 }
 
+/// Ядро сказало, что с микрофоном: странице — сразу, уведомление — если беда держится минуту.
+fn mic_state(app: &AppHandle, mic: mic::Mic) {
+    let seq = lock(app).mic.set(mic.clone());
+    let _ = app.emit("mic-state", mic);
+    let Some(seq) = seq else { return };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(mic::TELL_AFTER);
+        let text = lock(&app).mic.due(seq);
+        if let Some((title, sub)) = text {
+            show_toast(&app, title, &sub, "error");
+        }
+    });
+}
+
 /// Название игры для имени файла: окно в фокусе, если это не сам Clipback.
 fn current_game_label(app: &AppHandle) -> Option<String> {
     if let Some((title, pid)) = util::foreground_window() {
@@ -649,7 +700,8 @@ fn current_game_label(app: &AppHandle) -> Option<String> {
     lock(app).last_game.clone()
 }
 
-fn save_replay(app: &AppHandle) {
+/// Сохранить повтор: весь буфер или последние `seconds` секунд.
+fn save_replay(app: &AppHandle, seconds: Option<u32>) {
     let label = current_game_label(app);
     let (tx, settings) = {
         let i = lock(app);
@@ -660,10 +712,12 @@ fn save_replay(app: &AppHandle) {
         return;
     };
     let dest = util::clip_dir(&settings.out_dir, label.as_deref(), settings.game_folders);
-    let expected = storage::replay_expected(app);
+    let expected = storage::replay_expected(app, seconds);
+    // папку и место проверяет поток сохранения: диск с клипами мог уснуть, а буфер к этому
+    // времени уже должен быть снят
     let command = if settings.fast_replay {
         let stage = settings.replay_stage_dir;
-        Command::StageReplay { seconds: None, label, prepare: Box::new(move || {
+        Command::StageReplay { seconds, label, prepare: Box::new(move || {
             std::fs::create_dir_all(&stage)?;
             if !storage::enough_space(winutil::free_space(&stage), expected) {
                 anyhow::bail!("Мало места во временной папке {}", stage.display());
@@ -671,11 +725,11 @@ fn save_replay(app: &AppHandle) {
             replay_stage::prepare(&stage, &dest)
         }) }
     } else {
-        if let Some(r) = storage::save_blocked(app, expected) {
-            show_toast(app, &r, "Клип не сохранён — повтор пока в памяти", "error");
-            return;
-        }
-        Command::Save { seconds: None, label, dir: Some(dest), prepare: None }
+        let out_dir = settings.out_dir;
+        Command::Save { seconds, label, dir: None, prepare: Some(Box::new(move || match storage::blocked_at(&out_dir, expected) {
+            Some(r) => Err(anyhow::anyhow!("{r}, повтор пока в памяти")),
+            None => Ok(dest),
+        })) }
     };
     if tx.send(command).is_err() {
         show_toast(app, "Не удалось сохранить повтор", "Запись буфера уже остановлена", "error");
@@ -709,17 +763,6 @@ fn take_screenshot(app: &AppHandle) -> Result<clips::ClipEntry, String> {
 
 // ---------- окна ----------
 
-fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-    // пока окно было спрятано, тики буфера и список клипов ему не обновлялись
-    let _ = app.emit_to("main", "main-shown", ());
-    emit_state(app);
-}
-
 /// Спрятать оверлей: сначала интерфейс плавно гаснет, потом окно скрывается.
 fn hide_overlay(app: &AppHandle) {
     let Some(w) = app.get_webview_window("overlay") else { return };
@@ -731,14 +774,33 @@ fn hide_overlay(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(170));
-        // за это время оверлей могли открыть снова — тогда не прячем
-        if st(&app).overlay_seq.load(Ordering::SeqCst) == seq {
-            if let Some(w) = app.get_webview_window("overlay") {
-                let _ = w.hide();
+        let a = app.clone();
+        // решаем в главном потоке — там же, где оверлей открывают: иначе «спрятать» могло бы
+        // прийти уже после «показать»
+        let _ = app.run_on_main_thread(move || {
+            // за это время оверлей могли открыть снова — тогда не прячем
+            if st(&a).overlay_seq.load(Ordering::SeqCst) == seq {
+                if let Some(w) = a.get_webview_window("overlay") {
+                    let _ = w.hide();
+                    set_page_visible(&w, false);
+                }
+                let _ = a.emit_to("overlay", "overlay-hidden", ());
             }
-            let _ = app.emit_to("overlay", "overlay-hidden", ());
+        });
+    });
+}
+
+/// Сказать WebView2, видна ли страница. Сам он о спрятанном окне не знает и держит для него
+/// видеопамять и кадры, как для видимого.
+fn set_page_visible(w: &tauri::WebviewWindow, on: bool) {
+    let r = w.with_webview(move |p| {
+        if let Err(e) = unsafe { p.controller().SetIsVisible(on) } {
+            log(format!("оверлей: видимость страницы: {e}"));
         }
     });
+    if let Err(e) = r {
+        log(format!("оверлей: {e}"));
+    }
 }
 
 fn toggle_overlay(app: &AppHandle) {
@@ -756,6 +818,7 @@ fn toggle_overlay(app: &AppHandle) {
     let seq = st(app).overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
     // интерфейс оверлея начинает прозрачным и плавно проявляется (см. overlay-shown)
     let _ = app.emit_to("overlay", "overlay-will-show", ());
+    set_page_visible(&w, true);
     show_cloaked(app, &w, move |a| st(a).overlay_seq.load(Ordering::SeqCst) == seq);
     let _ = w.show();
     let _ = w.set_always_on_top(true);
@@ -785,77 +848,34 @@ fn show_cloaked(
     });
 }
 
-#[derive(Serialize, Clone)]
-struct ToastDto {
-    title: String,
-    sub: String,
-    icon: String,
-}
-
 /// Уведомление в углу экрана. Не забирает фокус — игра не свернётся.
 fn show_toast(app: &AppHandle, title: &str, sub: &str, icon: &str) {
-    let Some(w) = app.get_webview_window("toast") else { return };
-    let seq = st(app).toast_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = app.emit_to("toast", "toast", ToastDto { title: title.into(), sub: sub.into(), icon: icon.into() });
-    if let Ok(Some(m)) = w.primary_monitor() {
-        let scale = m.scale_factor();
-        let (tw, margin) = ((360.0 * scale) as i32, (20.0 * scale) as i32);
-        let _ = w.set_position(PhysicalPosition::new(m.position().x + m.size().width as i32 - tw - margin, m.position().y + margin));
-    }
-    show_cloaked(app, &w, move |a| st(a).toast_seq.load(Ordering::SeqCst) == seq);
-    if let Ok(h) = w.hwnd() {
-        winutil::show_no_activate(h.0 as isize);
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(3200));
-        // скрываем, только если за это время не появилось новое уведомление
-        if st(&app).toast_seq.load(Ordering::SeqCst) == seq {
-            if let Some(w) = app.get_webview_window("toast") {
-                if let Ok(h) = w.hwnd() {
-                    winutil::hide(h.0 as isize);
-                }
-            }
-        }
+    let (title, sub, icon) = (title.to_string(), sub.to_string(), icon.to_string());
+    let a = app.clone();
+    // окно и его таймер живут в главном потоке, а зовут нас отовсюду
+    let r = app.run_on_main_thread(move || {
+        let Ok(Some(m)) = a.primary_monitor() else { return };
+        let screen = toast::Screen { x: m.position().x, y: m.position().y, width: m.size().width as i32, scale: m.scale_factor() as f32 };
+        toast::show(&title, &sub, &icon, screen);
     });
+    if let Err(e) = r {
+        log(format!("уведомление: {e}"));
+    }
 }
 
-fn create_windows(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
-    let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Clipback")
-        .inner_size(1320.0, 820.0)
-        .min_inner_size(980.0, 620.0)
-        .theme(Some(tauri::Theme::Dark))
-        .background_color(tauri::window::Color(17, 18, 20, 255))
-        .initialization_script("window.__CLIPBACK_MODE__ = 'window';")
-        .visible(!start_hidden)
-        .center()
-        .build()?;
-    let handle = app.clone();
-    main.on_window_event(move |e| match e {
-        WindowEvent::CloseRequested { api, .. } => {
-            if lock(&handle).settings.close_to_tray {
-                api.prevent_close();
-                if let Some(w) = handle.get_webview_window("main") {
-                    let _ = w.hide();
-                }
-                // спрятанное окно WebView2 не считает скрытым — видео продолжало бы играть
-                let _ = handle.emit_to("main", "main-hidden", ());
-            } else {
-                handle.exit(0);
-            }
-        }
-        WindowEvent::Resized(_) => {
-            if handle.get_webview_window("main").is_some_and(|w| w.is_minimized().unwrap_or(false)) {
-                let _ = handle.emit_to("main", "main-hidden", ());
-            }
-        }
-        _ => {}
-    });
+/// Что страница узнаёт о своём окне до загрузки. `__CLIPBACK_HIDDEN__` — окно создано спрятанным:
+/// пока его не показали, оно не читает клипы с диска и не разбирает кадры посреди игры.
+fn init_script(mode: &str, hidden: bool) -> String {
+    let flag = if hidden { " window.__CLIPBACK_HIDDEN__ = true;" } else { "" };
+    format!("window.__CLIPBACK_MODE__ = '{mode}';{flag}")
+}
 
+/// Единственное окно WebView, которое живёт всё время: главное — см. `main_window`,
+/// уведомления и значок записи рисуются без браузера.
+fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("Clipback — оверлей")
-        .initialization_script("window.__CLIPBACK_MODE__ = 'overlay';")
+        .initialization_script(init_script("overlay", true))
         .transparent(true)
         .decorations(false)
         .shadow(false)
@@ -873,29 +893,7 @@ fn create_windows(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
         }
     });
 
-    let toast = WebviewWindowBuilder::new(app, "toast", WebviewUrl::App("index.html".into()))
-        .title("Clipback — уведомление")
-        .initialization_script("window.__CLIPBACK_MODE__ = 'toast';")
-        .transparent(true)
-        .decorations(false)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .focused(false)
-        .focusable(false)
-        .visible(false)
-        .position(-10000.0, -10000.0)
-        .inner_size(360.0, 80.0)
-        .build()?;
-    // окно без рамки получает свой окончательный стиль при первом показе через Tauri;
-    // показываем его один раз за краем экрана (без фокуса — так создано), затем прячем
-    let _ = toast.show();
-    let _ = toast.hide();
-    if let Ok(h) = toast.hwnd() {
-        winutil::make_passive(h.0 as isize);
-        indicator::exclude_from_capture(h.0 as isize);
-    }
+    set_page_visible(&overlay, false);
     // оверлей не должен попадать в повтор и скриншоты
     if let Ok(h) = overlay.hwnd() {
         indicator::exclude_from_capture(h.0 as isize);
@@ -924,8 +922,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
-            "open" => show_main(app),
-            "save" => save_replay(app),
+            "open" => main_window::show(app),
+            "save" => save_replay(app, None),
             "record" => toggle_record(app),
             "rec" => {
                 if lock(app).recorder.is_some() {
@@ -944,7 +942,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_tray_icon_event(|tray, e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                show_main(tray.app_handle());
+                main_window::show(tray.app_handle());
             }
         })
         .build(app)?;
@@ -989,7 +987,11 @@ fn register_hotkeys(app: &AppHandle) {
         (&s.hotkey_save, Action::Save, "сохранение"),
         (&s.hotkey_screenshot, Action::Screenshot, "скриншот"),
         (&s.hotkey_record, Action::Record, "запись"),
+        (&s.hotkey_save_short, Action::SaveShort, "последние 30 секунд"),
     ] {
+        if combo.is_empty() {
+            continue; // выключена в настройках
+        }
         match combo.parse::<Shortcut>() {
             Ok(sc) => match gs.register(sc) {
                 Ok(()) => map.push((sc, action)),
@@ -1010,7 +1012,8 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
     let action = lock(app).hotkeys.iter().find(|(s, _)| s.id() == sc.id()).map(|(_, a)| *a);
     match action {
         Some(Action::Overlay) => toggle_overlay(app),
-        Some(Action::Save) => save_replay(app),
+        Some(Action::Save) => save_replay(app, None),
+        Some(Action::SaveShort) => save_replay(app, Some(SHORT_SECS)),
         Some(Action::Record) => toggle_record(app),
         Some(Action::Screenshot) => {
             let app = app.clone();
@@ -1059,7 +1062,7 @@ fn set_recording(app: AppHandle, on: bool) {
 
 #[tauri::command]
 fn save_replay_cmd(app: AppHandle) {
-    save_replay(&app)
+    save_replay(&app, None)
 }
 
 #[tauri::command]
@@ -1070,7 +1073,13 @@ fn toggle_record_cmd(app: AppHandle) {
 /// Долгая работа (диск, перекодирование, COM) — в отдельном потоке: иначе она занимает
 /// поток асинхронных команд, и опрос состояния и микшера ждёт, пока идёт экспорт.
 pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+    // внутри замыкания: работа идёт до конца, даже если окно, которое её просило, закрылось
+    tauri::async_runtime::spawn_blocking(move || {
+        let _job = main_window::Job::start();
+        f()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1080,8 +1089,10 @@ async fn screenshot(app: AppHandle) -> Res<clips::ClipEntry> {
 
 #[tauri::command]
 async fn list_clips(app: AppHandle) -> Vec<clips::ClipEntry> {
-    storage::recheck(&app);
     let dir = out_dir(&app);
+    if !dir.is_dir() {
+        storage::recheck(&app); // пустой список сразу с объяснением; остальное замечает `storage::watch`
+    }
     let mut l = clips::list(&dir);
     favs(&app).mark(&mut l);
     hidden(&app).mark_with(&mut l, |e| &mut e.hidden);
@@ -1412,8 +1423,12 @@ fn start_drag(app: AppHandle, window: tauri::Window, path: String, icon_png_base
             drag::Image::Raw(icon),
             move |result, _| {
                 let dropped = matches!(result, drag::DragResult::Dropped);
-                if from_overlay && !dropped {
-                    toggle_overlay(&a2);
+                if from_overlay {
+                    match a2.get_webview_window("overlay") {
+                        // бросили — оверлей так и остаётся спрятанным
+                        Some(w) if dropped => set_page_visible(&w, false),
+                        _ => toggle_overlay(&a2),
+                    }
                 }
                 let _ = a2.emit("drag-done", dropped);
             },
@@ -1519,9 +1534,10 @@ fn set_settings(app: AppHandle, settings: Settings) -> Res<Settings> {
         let dir = new.out_dir.clone();
         std::thread::spawn(move || trash::flush_leftovers(&dir));
     }
-    if (&old.hotkey_overlay, &old.hotkey_save, &old.hotkey_screenshot, &old.hotkey_record)
-        != (&new.hotkey_overlay, &new.hotkey_save, &new.hotkey_screenshot, &new.hotkey_record)
-    {
+    let keys = |s: &Settings| {
+        [&s.hotkey_overlay, &s.hotkey_save, &s.hotkey_screenshot, &s.hotkey_record, &s.hotkey_save_short].map(String::clone)
+    };
+    if keys(&old) != keys(&new) {
         register_hotkeys(&app);
     }
     if new.auto_clean && (!old.auto_clean || old.clean_max_gb != new.clean_max_gb || old.clean_max_days != new.clean_max_days) {
@@ -1537,9 +1553,12 @@ fn set_settings(app: AppHandle, settings: Settings) -> Res<Settings> {
     let recording = lock(&app).recorder.is_some();
     if recording && old.capture_changed(&new) {
         restart_recording(&app);
-    } else if recording && old.buffer_minutes != new.buffer_minutes {
-        if let Some(r) = &lock(&app).recorder {
+    } else if let Some(r) = &lock(&app).recorder {
+        if old.buffer_minutes != new.buffer_minutes {
             let _ = r.sender().send(Command::SetBufferLength((new.buffer_minutes * 60.0).round() as u32));
+        }
+        if (old.mic_gain, old.mic_agc) != (new.mic_gain, new.mic_agc) {
+            let _ = r.sender().send(Command::SetMicGain { gain: new.mic_gain, agc: new.mic_agc });
         }
     }
     emit_state(&app);
@@ -1677,6 +1696,7 @@ fn watch_mic(app: AppHandle) {
 
 #[tauri::command]
 async fn pick_folder(app: AppHandle, window: tauri::Window) -> Option<String> {
+    let _job = main_window::Job::start();
     let start = out_dir(&app);
     // окно выбора привязано к окну, из которого его открыли, — поверх оверлея, а не под ним
     let mut d = app.dialog().file().set_directory(start);
@@ -1686,7 +1706,7 @@ async fn pick_folder(app: AppHandle, window: tauri::Window) -> Option<String> {
     d.blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Страница оверлея или уведомления нарисовала кадр после показа — снимаем «плащ».
+/// Страница оверлея нарисовала кадр после показа — снимаем «плащ».
 #[tauri::command]
 fn window_painted(window: tauri::Window) {
     if let Ok(h) = window.hwnd() {
@@ -1702,7 +1722,7 @@ fn hide_overlay_cmd(app: AppHandle) {
 #[tauri::command]
 fn show_main_cmd(app: AppHandle) {
     hide_overlay(&app);
-    show_main(&app)
+    main_window::show(&app)
 }
 
 #[tauri::command]
@@ -1739,7 +1759,7 @@ fn quit_app(app: AppHandle) {
 /// собираем заново по её журналу, недописанный повтор не спасти — он уходит в корзину Windows.
 fn recover_parts(app: AppHandle) {
     std::thread::spawn(move || {
-        // окно уведомлений должно успеть загрузиться
+        // запуску программы (захват, окна) это не должно мешать
         std::thread::sleep(Duration::from_secs(3));
         let dir = out_dir(&app);
         for part in clips::stale_parts(&dir, Duration::from_secs(120)) {
@@ -1790,7 +1810,7 @@ pub fn run() {
 
     tauri::Builder::default()
         // второй запуск просто показывает уже открытое окно
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| main_window::show(app)))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, sc, e| {
@@ -1804,7 +1824,7 @@ pub fn run() {
         // главное окно открывается там же и того же размера, что в прошлый раз
         .plugin(
             tauri_plugin_window_state::Builder::new()
-                .with_denylist(&["overlay", "toast"])
+                .with_denylist(&["overlay"])
                 .with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE)
                 .build(),
         )
@@ -1820,8 +1840,7 @@ pub fn run() {
             clipback_core::util::set_logger(|m| log(m));
             log(format!("Clipback {} запущен", env!("CARGO_PKG_VERSION")));
 
-            let settings_path = cfg_dir.join("settings.json");
-            let settings = Settings::load(&settings_path);
+            let settings = Settings::load(&cfg_dir.join("settings.json"));
             let _ = std::fs::create_dir_all(&settings.out_dir);
             // клипы, которые не успели уйти в корзину в прошлый раз
             trash::flush_leftovers(&settings.out_dir);
@@ -1829,23 +1848,14 @@ pub fn run() {
             // дорожки клипа для плеера (export::preview_tracks)
             let _ = app.asset_protocol_scope().allow_directory(export::tracks_dir(), true);
             let record = settings.record_on_start;
-            app.manage(AppState {
-                inner: Mutex::new(Inner { settings, ..Default::default() }),
-                settings_path,
-                generation: AtomicU64::new(0),
-                toast_seq: AtomicU64::new(0),
-                overlay_seq: AtomicU64::new(0),
-                peaks: Mutex::new(Default::default()),
-                rec_item: Mutex::new(None),
-            record_item: Mutex::new(None),
-            favorites: Mutex::new(library::Favorites::load(cfg_dir.join("favorites.json"))),
-            hidden: Mutex::new(library::Favorites::load(cfg_dir.join("hidden.json"))),
-            trash: trash::Trash::default(),
-            stopper: Mutex::new(None),
-            });
+            app.manage(AppState::new(settings, &cfg_dir));
 
             widgets::init(&handle);
-            create_windows(&handle, start_hidden)?;
+            // запуск вместе с Windows — сразу в трей: главное окно появится, когда его откроют
+            if !start_hidden {
+                main_window::create(&handle, false)?;
+            }
+            create_overlay(&handle)?;
             sync_autostart(&handle);
             watch_mic(handle.clone());
             power::start(&handle);
@@ -1898,6 +1908,8 @@ pub fn run() {
             report::reveal_report,
             open_clips_folder,
             export::copy_clip,
+            export::copy_trim,
+            export::share_trim,
             start_drag,
             copy_image,
             set_favorite,
@@ -1920,6 +1932,7 @@ pub fn run() {
             frontend_log,
             quit_app,
             update::check_update,
+            update::pending_update,
             update::install_update,
             update::take_whats_new,
             widgets::mixer_state,
@@ -1934,14 +1947,26 @@ pub fn run() {
             widgets::set_mic_mute,
             widgets::system_load,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("не удалось запустить Clipback")
-        .run(|app, e| {
-            if let tauri::RunEvent::Exit = e {
-                // корректно останавливаем захват; то, что ждало «Вернуть», — в корзину
-                let _ = stop_for_exit(app);
-                st(app).trash.finalize_all();
-                log("выход");
-            }
-        });
+        .run(on_run_event);
+}
+
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+fn on_run_event(app: &AppHandle, e: tauri::RunEvent) {
+    match e {
+        // закрылось последнее окно (главное уничтожают, пока оно в трее) — программа живёт дальше;
+        // настоящий выход всегда просят через `app.exit`, у него есть код
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        tauri::RunEvent::Exit => {
+            // корректно останавливаем захват; то, что ждало «Вернуть», — в корзину
+            let _ = stop_for_exit(app);
+            st(app).trash.finalize_all();
+            log("выход");
+        }
+        _ => {}
+    }
 }

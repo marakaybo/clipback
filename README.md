@@ -59,11 +59,17 @@ cargo build --release
 ## Тесты
 
 ```
-cd core && cargo test --release                       # 42 теста ядра
+cd core && cargo test --release                       # ядро
 cd core && cargo test --release -- --ignored          # запись на настоящей видеокарте
 cd app  && cargo test                                 # настройки и работа с файлами
 node ui/tests/names.test.js ui/app.js                 # разбор имён клипов
 node ui/tests/montage.test.js                         # куски монтажа, отмена, время монтажа ↔ исходника
+node ui/tests/notes.test.js                           # «что нового» со страницы релиза
+node ui/tests/edits.test.js                           # незаконченные правки клипов
+node ui/tests/storage.test.js ui/app.js               # оценка буфера в памяти
+node ui/tests/thumbstore.test.js                      # какие превью хранить на диске
+node ui/tests/trackaudio.test.js                      # звук плеера по дорожкам
+node ui/tests/work.test.js                            # слой прогресса
 ```
 
 Интерфейс можно открыть и в обычном браузере (`ui/index.html` через любой локальный сервер) — он запустится с демо-данными.

@@ -13,6 +13,40 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 #[derive(Default)]
 pub struct UpdateState {
     pending: Mutex<Option<Update>>,
+    notice: Mutex<Notice>,
+}
+
+/// О каждой версии говорим один раз за запуск программы, а не каждые 6 часов.
+#[derive(Default)]
+struct Notice {
+    /// О какой версии уже ушло событие `update-available`.
+    sent: String,
+    /// О какой версии владелец уже видел сообщение в главном окне.
+    seen: String,
+}
+
+impl Notice {
+    /// Фоновая проверка нашла версию. Слать ли событие; `visible` — главное окно сейчас на экране.
+    fn found(&mut self, version: &str, visible: bool) -> bool {
+        if self.sent == version {
+            return false;
+        }
+        self.sent = version.into();
+        if visible {
+            self.seen = version.into();
+        }
+        true
+    }
+
+    /// Страница спросила про обновление. Говорили ли о нём раньше; если спросило главное окно,
+    /// оно само и скажет, и дальше версия считается показанной.
+    fn asked(&mut self, version: &str, main: bool) -> bool {
+        let before = self.seen == version;
+        if main {
+            self.seen = version.into();
+        }
+        before
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -112,20 +146,39 @@ pub fn open_releases_page() {
     }
 }
 
+fn info(u: &Update) -> UpdateInfo {
+    UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default(), portable: is_portable() }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUpdate {
+    #[serde(flatten)]
+    info: UpdateInfo,
+    /// Сообщение об этой версии уже показывали: страница рисует только кнопку, без уведомления.
+    announced: bool,
+}
+
+/// Последнее найденное обновление: главного окна могло не быть, когда пришло `update-available`.
+#[tauri::command]
+pub fn pending_update(window: tauri::WebviewWindow) -> Option<PendingUpdate> {
+    let state = window.state::<UpdateState>();
+    let info = state.pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(info)?;
+    let announced = state.notice.lock().unwrap_or_else(|e| e.into_inner()).asked(&info.version, window.label() == "main");
+    Some(PendingUpdate { info, announced })
+}
+
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
     let found = find(&app).await?;
-    let info = found.as_ref().map(|u| UpdateInfo {
-        version: u.version.clone(),
-        notes: u.body.clone().unwrap_or_default(),
-        portable: is_portable(),
-    });
+    let info = found.as_ref().map(info);
     *app.state::<UpdateState>().pending.lock().unwrap_or_else(|e| e.into_inner()) = found;
     Ok(info)
 }
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    let _job = crate::main_window::Job::start();
     let pending = app.state::<UpdateState>().pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let update = match pending {
         Some(u) => u,
@@ -326,15 +379,15 @@ pub fn check_on_start(app: AppHandle) {
     // а раньше узнавала о новой версии только при запуске.
     tauri::async_runtime::spawn(async move {
         tokio_sleep(8).await;
-        let mut told = String::new();
         loop {
             let wait = match check_update(app.clone()).await {
                 Ok(Some(info)) => {
-                    if info.version != told {
+                    let visible = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+                    let new = app.state::<UpdateState>().notice.lock().unwrap_or_else(|e| e.into_inner()).found(&info.version, visible);
+                    if new {
                         crate::log(format!("доступно обновление {}", info.version));
-                        told = info.version.clone();
+                        let _ = app.emit("update-available", info);
                     }
-                    let _ = app.emit("update-available", info);
                     // для проверки обновления без интерфейса: сразу ставить найденное
                     if std::env::var_os("CLIPBACK_UPDATE_AUTO").is_some() {
                         if let Err(e) = install_update(app.clone()).await {
@@ -361,6 +414,33 @@ async fn tokio_sleep(secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_version_is_announced_once() {
+        // окно на экране: событие одно, следующие проверки молчат
+        let mut n = Notice::default();
+        assert!(n.found("0.6.1", true));
+        assert!(!n.found("0.6.1", true));
+        assert!(n.asked("0.6.1", true), "новая страница того же окна не повторяет");
+        assert!(n.found("0.6.2", true), "другая версия — новое событие");
+        assert!(!n.found("0.6.2", false));
+
+        // нашлось, пока главного окна не было: скажет первая открытая страница, и только она
+        let mut n = Notice::default();
+        assert!(n.found("0.6.1", false));
+        assert!(!n.asked("0.6.1", false), "оверлей спросил — это ещё не показ");
+        assert!(!n.asked("0.6.1", true));
+        assert!(n.asked("0.6.1", true));
+        assert!(!n.found("0.6.1", true));
+    }
+
+    #[test]
+    fn pending_update_keeps_the_event_shape() {
+        let info = UpdateInfo { version: "0.6.1".into(), notes: "н".into(), portable: false };
+        let mut event = serde_json::to_value(&info).unwrap();
+        event["announced"] = true.into();
+        assert_eq!(serde_json::to_value(PendingUpdate { info, announced: true }).unwrap(), event);
+    }
 
     #[test]
     fn replace_keeps_names() {

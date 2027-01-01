@@ -40,6 +40,11 @@ jobs:
           node ui/tests/names.test.js ui/app.js
           node ui/tests/notes.test.js
           node ui/tests/montage.test.js
+          node ui/tests/edits.test.js
+          node ui/tests/storage.test.js ui/app.js
+          node ui/tests/thumbstore.test.js
+          node ui/tests/trackaudio.test.js
+          node ui/tests/work.test.js
 
       # подсказки, на результат не влияют
       - name: Clippy core

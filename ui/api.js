@@ -100,7 +100,10 @@
   const micCase = /[?&]mic(sub|gone)/.exec(location.search);
   if (micCase) {
     Object.assign(settings, { micDevice: "mic-9", micName: "Микрофон (fifine Microphone)" });
-    setTimeout(() => emit("mic-state", micCase[1] === "sub" ? { state: "substitute", name: "Микрофон (USB Audio)" } : { state: "missing", name: null }), 1200);
+    setTimeout(() => {
+      state.micState = micCase[1] === "sub" ? { state: "substitute", name: "Микрофон (USB Audio)" } : { state: "missing", name: null };
+      emit("mic-state", state.micState);
+    }, 1200);
   }
   if (location.search.includes("nodrive")) settings.outDir = "G:\\MEDIA+\\клипы ClipBack";
   if (location.search.includes("lowmem")) settings.bufferMinutes = 20;
@@ -219,7 +222,7 @@
       { id: "mic-2", name: "Микрофон (Realtek)", isDefault: false, muted: false, volume: 1, peak: 0 },
     ],
     list_audio_apps: () => [{ exe: "Discord.exe", name: "Discord" }, { exe: "bf6.exe", name: "Battlefield 6" }, { exe: "Spotify.exe", name: "Spotify" }],
-    set_recording: ({ on }) => { state.recording = on; if (!on) state.status = null; emit("state", state); },
+    set_recording: ({ on }) => { state.recording = on; if (!on) state.status = state.micState = null; emit("state", state); },
     save_replay_cmd: () => {
       if (!state.recording) return;
       const c = mk(`${state.lastGame} ${stamp(Date.now())}`, 0, settings.bufferMinutes * 60, Math.random() * 300);

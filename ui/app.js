@@ -2342,12 +2342,13 @@ function main() {
       o.value = mics[i].id;
       o.textContent = mics[i].name + (mics[i].isDefault ? " — основной в Windows" : "");
     });
-    if (s.micDevice && !mics.some((m) => m.id === s.micDevice)) {
+    const mine = currentMic();
+    if (s.micDevice && !mine) {
       // выбранного микрофона сейчас нет — показываем, какой это был, а не пустую строку
       const name = micShort(s.micName || "Выбранный микрофон");
       micSel.append(new Option(S.mics ? `${name} — не найден` : name, s.micDevice));
     }
-    micSel.value = s.micDevice || "";
+    micSel.value = s.micDevice ? (mine || { id: s.micDevice }).id : "";
     micSel.disabled = !s.mic;
     $("#set-mic-gain").value = Math.round(s.micGain * 100);
     $("#set-mic-gain-val").textContent = `×${s.micGain.toFixed(2).replace(/\.?0+$/, "")}`;
@@ -2573,7 +2574,7 @@ function main() {
   $("#set-mic").addEventListener("change", (e) => saveSettings({ mic: e.target.checked }));
   $("#set-mic-device").addEventListener("change", (e) => {
     const m = (S.mics || []).find((x) => x.id === e.target.value);
-    S.micState = S.state.micState = null; // о новом микрофоне ядро скажет само
+    S.state.micState = null; // о новом микрофоне ядро скажет само
     saveSettings({ micDevice: e.target.value || null, micName: m ? m.name : null });
   });
   $("#set-mic-gain").addEventListener("input", (e) => ($("#set-mic-gain-val").textContent = `×${(e.target.value / 100).toFixed(2).replace(/\.?0+$/, "")}`));
@@ -2594,11 +2595,12 @@ function main() {
   /// Беда с микрофоном: выбранного нет и пишется другой (substitute) или не пишется никакой (missing).
   const micShort = (name) => name.replace(/^(?:Микрофон|Microphone) \((.+)\)$/, "$1"); // «Микрофон (fifine)» → «fifine»
   function micTrouble() {
-    const m = S.state.micState || S.micState;
+    const m = S.state.micState;
     return m && m.state !== "ok" && S.state.settings.mic ? m : null;
   }
   let micTold = "";
   function tellMic() {
+    if (!S.state.micState) return; // захват не идёт — что с микрофоном, неизвестно
     const m = micTrouble();
     const now = m ? `${m.state}|${m.name || ""}` : "";
     if (winHidden || now === micTold) return;
@@ -2610,8 +2612,7 @@ function main() {
     } else if (!m && before) toast("Микрофон снова пишется", "", "check");
   }
   api.on("mic-state", (m) => {
-    S.micState = m;
-    if (!S.state) return;
+    if (!S.state) return; // придёт вместе с состоянием
     S.state.micState = m;
     renderState();
     tellMic();
@@ -2621,7 +2622,9 @@ function main() {
     const s = S.state && S.state.settings;
     const mics = S.mics || [];
     if (!s) return null;
-    return mics.find((m) => (s.micDevice ? m.id === s.micDevice : m.isDefault)) || null;
+    if (!s.micDevice) return mics.find((m) => m.isDefault) || null;
+    // Windows могла дать микрофону новый номер — тогда узнаём его по имени, как и ядро
+    return mics.find((m) => m.id === s.micDevice) || mics.find((m) => s.micName && m.name === s.micName) || null;
   }
 
   function renderMicHint() {

@@ -15,8 +15,7 @@ use windows::Win32::UI::Shell::{
     FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
 };
 
 fn wide(p: &Path) -> Vec<u16> {
@@ -289,16 +288,6 @@ mod dib_tests {
         // первая строка в файле — нижняя (синяя), порядок BGR
         assert_eq!(&d[40..43], &[255, 0, 0]);
         assert_eq!(&d[48..51], &[0, 0, 255]);
-    }
-}
-
-/// Сделать окно «прозрачным для мыши», не забирающим фокус и без кнопки на панели задач.
-pub fn make_passive(hwnd: isize) {
-    unsafe {
-        let h = HWND(hwnd as _);
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) as isize;
-        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | add);
     }
 }
 
