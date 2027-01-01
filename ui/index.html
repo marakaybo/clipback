@@ -97,7 +97,7 @@
         <div class="pick-bar" id="pick-bar" hidden>
           <span id="pick-info"></span>
           <button class="btn btn-ghost sm-btn" id="pick-hide" title="Скрыть выбранные — превью будет размыто">Скрыть</button>
-          <button class="btn btn-ghost sm-btn" id="pick-one" title="Копии рядом с клипами: голос и игра на одной звуковой дорожке — для Discord, Telegram и плееров" hidden>Одна дорожка</button>
+          <button class="btn btn-ghost sm-btn" id="pick-one" title="Сохранить копии в одну дорожку — для Discord и Telegram" hidden>В одну дорожку</button>
           <button class="btn btn-ghost sm-btn danger-btn" id="pick-delete">В корзину</button>
           <button class="icon-btn sm" id="pick-clear" title="Снять выделение (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
@@ -117,9 +117,6 @@
             <div class="player-head-actions">
               <button class="icon-btn sm hide-btn" id="btn-hide" title="Скрыть запись — превью будет размыто"><svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a14 14 0 0 1-3.2 4.2M6.6 6.6A14 14 0 0 0 2 12c1 2.5 5 7 10 7a9.6 9.6 0 0 0 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
               <button class="icon-btn sm star-btn" id="btn-fav" title="В избранное — автоочистка не тронет"><svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></button>
-              <button class="icon-btn sm" id="btn-copy" title="Копировать весь клип для отправки с одной звуковой дорожкой">
-                <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>
-              </button>
               <button class="icon-btn sm" id="btn-reveal" title="Показать в папке">
                 <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               </button>
@@ -146,13 +143,13 @@
             </div>
             <div class="work" id="work" role="status" aria-live="polite" hidden>
               <div class="work-box">
-                <div class="work-head"><b class="work-name"></b><span class="work-pct mono"></span></div>
+                <div class="work-head"><b class="work-name"></b><span class="work-pct mono"></span><button class="icon-btn sm work-close" title="Закрыть (Esc)" aria-label="Закрыть" hidden><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
                 <div class="progress"><div class="progress-fill"></div></div>
                 <div class="work-sub" hidden></div>
                 <div class="work-actions">
                   <button class="btn btn-ghost work-cancel">Отмена</button>
-                  <button class="btn btn-ghost work-close" hidden>Закрыть</button>
-                  <button class="btn btn-accent work-reveal" hidden>Показать в папке</button>
+                  <button class="btn btn-ghost work-reveal" hidden>Показать в папке</button>
+                  <button class="btn btn-accent work-copy" hidden>Копировать</button>
                 </div>
               </div>
             </div>
@@ -164,7 +161,7 @@
               <svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/></svg>
               <span>Редактировать</span>
             </button>
-            <button class="btn btn-ghost" id="btn-shot-copy" title="Копировать изображение">
+            <button class="btn btn-ghost" id="btn-shot-copy" title="Ctrl+C">
               <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>
               <span>Копировать</span>
             </button>
@@ -320,20 +317,20 @@
           <div><span class="muted">≈ Размер</span><b id="est-size">0 МБ</b></div>
         </div>
 
-        <div class="hint export-why" id="export-why" hidden>Выделите кусок на таймлайне</div>
-
-        <button class="btn btn-accent wide" id="btn-export">
-          <svg viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></svg>
-          Сохранить отрезок
+        <button class="btn btn-accent wide" id="btn-copy" title="Выделенное — одним файлом в буфер обмена (Ctrl+C)">
+          <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>
+          Копировать
         </button>
-        <button class="btn btn-ghost wide" id="btn-frame">
-          <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-          Сохранить кадр
-        </button>
-        <button class="btn btn-ghost wide" id="btn-one" title="Сохранить весь клип рядом с оригиналом с выбранным звуком для отправки" hidden>
-          <svg viewBox="0 0 24 24"><path d="M4 12h3l2-5 3 10 3-8 2 3h3"/></svg>
-          Копия всего клипа для отправки
-        </button>
+        <div class="save-row">
+          <!-- подсказка на обёртке: у неактивной кнопки она не всплывает -->
+          <span class="btn-wrap" id="export-wrap"><button class="btn btn-ghost wide" id="btn-export">
+            <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg>
+            Сохранить
+          </button></span>
+          <button class="icon-btn" id="btn-frame" title="Сохранить кадр (S)">
+            <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+          </button>
+        </div>
       </aside>
     </div>
   </div>
@@ -498,6 +495,7 @@
             <dt>На кадр назад / вперёд</dt><dd>, .</dd>
             <dt>Предыдущий / следующий клип</dt><dd>↑ ↓</dd>
             <dt>Сохранить кадр</dt><dd>S</dd>
+            <dt>Копировать отрезок</dt><dd>Ctrl + C</dd>
             <dt>Сохранить отрезок</dt><dd>Ctrl + S</dd>
             <dt>Звук вкл / выкл</dt><dd>M</dd>
             <dt>Во весь экран</dt><dd>F</dd>

@@ -260,6 +260,15 @@
     copy_clip: async ({ path }) => {
       if (find(path).audioTracks > 1) await fakeWork(10, 60);
     },
+    // то же для выделенного: куски одним файлом
+    copy_trim: async ({ path, quality }) => {
+      await fakeWork(quality && quality !== "original" ? 40 : 10, 60);
+      return `${path}#share`;
+    },
+    share_trim: async ({ path, quality }) => {
+      await fakeWork(quality && quality !== "original" ? 40 : 10, 60);
+      return `${path}#share`;
+    },
     share_copy: async ({ path }) => {
       await fakeWork(10, 60);
       return path;

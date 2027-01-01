@@ -360,9 +360,6 @@
       if (on !== M.wasOn) {
         M.wasOn = on;
         $("#export .panel-head span").textContent = on ? "Монтаж" : "Отрезок";
-        const btn = $("#btn-export");
-        const label = [...btn.childNodes].reverse().find((n) => n.nodeType === 3 && n.textContent.trim());
-        if (label) label.textContent = on ? " Сохранить монтаж " : " Сохранить отрезок ";
         h.renderQuality();
         h.updateExport();
       }
@@ -502,7 +499,7 @@
           quality: h.quality(),
         });
         const sub = `${h.fmt(r.duration, 1)} · ${r.pieces} ${plural(r.pieces)} · ${h.mb(r.clip.size)}`;
-        if (!h.work.done(`Монтаж сохранён · ${sub}`, r.clip.path)) h.toast("Монтаж сохранён", sub, "scissors");
+        if (!h.work.done(`Монтаж сохранён · ${sub}`, r.clip.path)) h.toast("Монтаж сохранён", sub, "scissors", { label: "Копировать", run: () => h.copyFile(r.clip.path) });
         S.busy = false;
         await h.loadClips(r.clip.path);
       } catch (e) {
@@ -569,6 +566,9 @@
     return {
       active: () => active() && isVideo(),
       total: () => (active() ? Cuts.total(pieces()) : 0),
+      marking: () => M.anchor !== null,
+      /// Что уйдёт в файл: [[начало, конец], …].
+      pairs: () => Cuts.toPairs(Cuts.exportRanges(pieces())),
       key,
       tick,
       beforePlay,

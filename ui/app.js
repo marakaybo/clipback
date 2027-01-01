@@ -213,7 +213,7 @@ function main() {
   }
 
   // слой «идёт сохранение» поверх видео (ui/work.js): проценты приходят от ядра
-  const work = Work.create($("#work"), { api, reveal: (path) => call("reveal_clip", { path }, "Не удалось открыть папку").catch(() => {}) });
+  const work = Work.create($("#work"), { api, reveal: (path) => call("reveal_clip", { path }, "Не удалось открыть папку").catch(() => {}), copy: (path) => copyFile(path) });
   api.on("export-progress", (f) => work.progress(f));
 
   // ---------- подтверждение ----------
@@ -771,15 +771,17 @@ function main() {
   });
   addEventListener("pointerup", () => ((dragOut.pending = null), (dragHeld = false), document.body.classList.remove("grabbing")));
 
-  /// В другие программы уходит копия с одной дорожкой: Discord и плееры играют только первую.
+  /// В другие программы уходит то же, что и по «Копировать»: выделенное и с одной дорожкой.
   async function dragClip(c, icon) {
     let path = c.path;
-    if (multiTrack(c) || (c === S.clip && c.kind === "video" && (audioKeep(c) || audioGains(c)))) {
-      if (S.busy) return toast("Подождите", "Идёт сохранение — перетащите клип, когда оно закончится", "info");
+    const pieces = selected(c);
+    if (pieces || multiTrack(c) || (isOpen(c) && (audioKeep(c) || audioGains(c)))) {
+      if (S.busy) return toast("Подождите", "Идёт сохранение", "info");
       S.busy = true;
-      work.start("Готовлю файл с одной дорожкой…");
+      updateExport();
+      work.start("Готовлю файл…");
       try {
-        path = await api.call("share_copy", { path: c.path, audioKeep: c === S.clip ? audioKeep(c) : null, audioGains: c === S.clip ? audioGains(c) : null });
+        path = (await share("share", c, pieces)).path;
       } catch (e) {
         if (!cancelled(e)) toast("Не получилось подготовить файл", String(e), "error");
         return;
@@ -788,7 +790,7 @@ function main() {
         workDone();
       }
       // пока готовили, кнопку отпустили — второй раз копия уже готова, перетащится сразу
-      if (!dragHeld) return toast("Файл готов", "Перетащите клип ещё раз", "check");
+      if (!dragHeld) return toast("Файл готов", "Перетащите ещё раз", "check");
     }
     api.call("start_drag", { path, iconPngBase64: icon }).catch((err) => toast("Не получилось перетащить", String(err), "error"));
   }
@@ -1409,7 +1411,7 @@ function main() {
   // монтаж: несколько кусков одним файлом (ui/montage.js)
   const mt = window.Montage.create({
     S, $, tl, tToX, xToT, seek, setPlaying, updateAll, updateExport, renderQuality, showProgress, work, workDone, toast, fmt, mb, api, loadClips, audioKeep, audioGains,
-    quality: () => (S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality),
+    quality: qualityArg, copyFile,
   });
 
   // ---------- звуковые дорожки ----------
@@ -1749,15 +1751,15 @@ function main() {
     const len = mt.active() ? mt.total() : S.outT - S.inT;
     $("#est-len").textContent = fmt(len, 1);
     $("#est-size").textContent = c.duration > 0 ? mb(estimateSize(c, len)) : "—";
-    const whole = !(S.mixdown && multiTrack(c)) && !mt.active() && S.inT <= 0.01 && S.outT >= c.duration - 0.01 && audioKeep(c) === null && audioGains(c) === null && S.exportQuality === "original";
+    // клип целиком и без изменений: сохранять рядом его копию незачем, а копировать — можно
+    const whole = !(S.mixdown && multiTrack(c)) && !selected(c) && audioKeep(c) === null && audioGains(c) === null;
     const tooLong = S.exportQuality === "discord" && !sizeFit(len, S.discordMb, exportTracks(c)).ok;
-    $("#btn-export").disabled = S.busy || whole || tooLong || (mt.active() && len < 0.1);
+    const no = S.busy || tooLong || mt.marking() || (mt.active() && len < 0.1);
+    $("#btn-copy").disabled = no;
+    $("#btn-export").disabled = no || whole;
     if (S.exportQuality === "discord") renderQuality(); // подсказка зависит от длины отрезка
     mt.qualityHint();
-    // подсказка у неактивной кнопки не всплывает — причину пишем рядом
-    $("#export-why").hidden = !whole || S.busy;
-    $("#btn-one").hidden = !multiTrack(c) || mt.active();
-    $("#btn-export").title = whole ? "Выделите на таймлайне нужный кусок, выключите дорожку, измените её громкость или выберите качество" : "Ctrl+S";
+    $("#export-wrap").title = whole ? "Выделите отрезок на таймлайне, выключите дорожку или выберите качество" : "Ctrl+S";
   }
 
   function showProgress(f) {
@@ -1775,6 +1777,8 @@ function main() {
     const c = S.clip;
     if (!c || c.kind !== "video" || S.busy || $("#btn-export").disabled) return;
     if (mt.active()) return mt.save();
+    // клип целиком, только в одну дорожку — ядро не режет его, а сводит звук
+    if (S.saveMode === "copy" && S.mixdown && multiTrack(c) && !selected(c)) return oneTrack([c]);
     const len = S.outT - S.inT;
     const replace = S.saveMode === "replace";
     if (replace && !(await confirmBox("Оставить только отрезок?", `В файле останется ${fmt(len, 1)}, остальное видео удалится.`, "Заменить"))) return;
@@ -1795,13 +1799,13 @@ function main() {
         mixdown: S.mixdown || S.exportQuality === "discord",
         audioKeep: audioKeep(c),
         audioGains: audioGains(c),
-        quality: S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality,
+        quality: qualityArg(),
       });
       const shift = S.inT - r.start;
       const note = shift > 0.05 ? ` · начало на ${shift.toFixed(1)} с раньше (ключевой кадр)` : "";
       const q = !reencode ? "" : S.exportQuality === "discord" ? ` · ${mb(r.clip.size)} из ${S.discordMb} МБ` : ` · ${QUALITY[S.exportQuality].name.toLowerCase()} качество, ${mb(r.clip.size)}`;
       const sub = `${fmt(r.end - r.start, 1)}${q}${note}`;
-      if (!work.done(`${replace ? "Клип обрезан" : "Отрезок сохранён"} · ${sub}`, r.clip.path)) toast(replace ? "Клип обрезан" : "Отрезок сохранён", sub, "scissors");
+      if (!work.done(`${replace ? "Клип обрезан" : "Отрезок сохранён"} · ${sub}`, r.clip.path)) toast(replace ? "Клип обрезан" : "Отрезок сохранён", sub, "scissors", copyAction(r.clip.path));
       await loadClips(r.clip.path);
     } catch (e) {
       work.fail();
@@ -1889,7 +1893,7 @@ function main() {
       toast("Не получилось скопировать", String(e), "error");
     }
   }
-  $("#btn-shot-copy").onclick = async () => {
+  async function copyShot() {
     const c = S.clip;
     if (!c || c.kind !== "shot") return;
     try {
@@ -1907,31 +1911,72 @@ function main() {
       await copyShotImage(cv.toDataURL("image/png").split(",")[1]);
     } catch (e) {
       // не вышло картинкой — копируем файл, его тоже можно вставить в Discord
-      $("#btn-copy").click();
+      copyFile(c.path);
     }
-  };
+  }
+  $("#btn-shot-copy").onclick = copyShot;
 
-  // ---------- действия с клипом ----------
-  $("#btn-copy").onclick = async () => {
-    const c = S.clip;
-    if (!c || S.busy) return;
-    const one = multiTrack(c) || (c.kind === "video" && (audioKeep(c) !== null || audioGains(c) !== null));
+  // ---------- копирование: выделенное — одним файлом в буфер обмена ----------
+  const isOpen = (c) => !!S.clip && samePath(c.path, S.clip.path);
+  function qualityArg() {
+    return S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality;
+  }
+
+  /// Что выделено в открытом клипе: куски [[начало, конец], …]. null — клип целиком, как есть.
+  function selected(c) {
+    if (c.kind !== "video" || !isOpen(c)) return null;
+    if (mt.active()) return mt.pairs();
+    const all = S.inT <= 0.01 && S.outT >= c.duration - 0.01;
+    return all && S.exportQuality === "original" ? null : [[S.inT, S.outT]];
+  }
+
+  /// Файл для отправки. Звук — одной дорожкой: Discord и плееры играют только первую.
+  /// how: "copy" — в буфер обмена, "share" — только путь (для перетаскивания).
+  async function share(how, c, pieces) {
+    const args = { path: c.path, audioKeep: isOpen(c) ? audioKeep(c) : null, audioGains: isOpen(c) ? audioGains(c) : null };
+    if (pieces) {
+      try {
+        return { path: await api.call(`${how}_trim`, { ...args, pieces, quality: qualityArg() }), cut: true };
+      } catch (e) {
+        // ядро старше интерфейса и отрезков не отдаёт — остаётся клип целиком
+        if (!/^Command \S+ not found|^нет команды/.test(String(e))) throw e;
+      }
+    }
+    return { path: await api.call(how === "copy" ? "copy_clip" : "share_copy", args), cut: false };
+  }
+
+  async function copying(run, name) {
+    if (S.busy) return;
     S.busy = true;
-    if (one) work.start("Готовлю файл с одной дорожкой…");
+    updateExport();
+    work.start("Копирую…");
     try {
-      await api.call("copy_clip", { path: c.path, audioKeep: c === S.clip ? audioKeep(c) : null, audioGains: c === S.clip ? audioGains(c) : null });
-      work.fail(); // для копирования «Готово» не нужно — скажет уведомление
-      toast("Файл скопирован", one ? "Голос и игра на одной дорожке — вставьте через Ctrl+V в Discord или Telegram" : "Вставьте его в Discord или Telegram через Ctrl+V", "copy");
+      toast(name(await run()), "Ctrl+V", "copy");
     } catch (e) {
-      work.fail();
       if (cancelled(e)) toast("Копирование отменено", "", "info");
       else toast("Не удалось скопировать", String(e), "error");
     } finally {
+      work.fail(); // «Готово» здесь не нужно — скажет уведомление
       workDone();
     }
-  };
+  }
+  /// «Копировать» и Ctrl+C.
+  function copySelection() {
+    const c = S.clip;
+    if (!c || c.broken) return;
+    if (c.kind === "shot") return copyShot();
+    if ($("#btn-copy").disabled) return;
+    const pieces = selected(c), montage = mt.active();
+    return copying(() => share("copy", c, pieces), (r) => (!r.cut ? "Клип скопирован" : montage ? "Монтаж скопирован" : "Отрезок скопирован"));
+  }
+  /// Готовый файл целиком (только что сохранённый).
+  function copyFile(path) {
+    return copying(() => api.call("copy_clip", { path, audioKeep: null, audioGains: null }), () => "Скопировано");
+  }
+  const copyAction = (path) => ({ label: "Копировать", run: () => copyFile(path) });
+  $("#btn-copy").onclick = copySelection;
 
-  // ---------- «Одна дорожка»: копия рядом с клипом для отправки из папки ----------
+  // ---------- «В одну дорожку»: копия рядом с клипом для отправки из папки ----------
   /// В клипе несколько звуковых дорожек — плееры и мессенджеры сыграют только первую.
   function multiTrack(c) {
     return !!c && c.kind === "video" && !c.broken && (c.audioTracks || 0) > 1;
@@ -1942,23 +1987,23 @@ function main() {
     if (!list.length || S.busy) return;
     S.busy = true;
     updateExport();
-    work.start(list.length === 1 ? "Делаю копию с одной дорожкой…" : `Делаю копии с одной дорожкой (${list.length})…`);
+    work.start(list.length === 1 ? "Сохраняю копию…" : `Сохраняю копии (${list.length})…`);
     try {
       const single = list.length === 1 && list[0] === S.clip;
       const r = await api.call("one_track_clips", { paths: list.map((c) => c.path), audioKeep: single ? audioKeep(list[0]) : null, audioGains: single ? audioGains(list[0]) : null });
-      const sub = r.length === 1 ? `${clipTitle(r[0])} · ${mb(r[0].size)}` : `${r.length} шт. рядом с оригиналами`;
-      if (!work.done(sub, r[0].path)) toast("Копия с одной дорожкой готова", sub, "check");
+      const one = r.length === 1;
+      const sub = one ? `${clipTitle(r[0])} · ${mb(r[0].size)}` : `${r.length} шт. рядом с оригиналами`;
+      if (!work.done(sub, r[0].path)) toast(one ? "Копия сохранена" : "Копии сохранены", sub, "check", one ? copyAction(r[0].path) : null);
       S.picked.clear();
       await loadClips(list.length === 1 ? r[0].path : undefined);
     } catch (e) {
       work.fail();
       if (cancelled(e)) toast("Отменено", "", "info");
-      else toast("Не удалось сделать копию", String(e), "error");
+      else toast("Не удалось сохранить копию", String(e), "error");
     } finally {
       workDone();
     }
   }
-  $("#btn-one").onclick = () => oneTrack([S.clip]);
   $("#pick-one").onclick = () => oneTrack(S.clips.filter((c) => S.picked.has(c.path)));
   $("#btn-reveal").onclick = () => S.clip && call("reveal_clip", { path: S.clip.path }, "Не удалось открыть папку");
 
@@ -2609,6 +2654,15 @@ function main() {
     const el = $("#clip-list .clip.active");
     if (el) el.focus({ preventScroll: true });
   }
+  /// Клавиша нужна самому полю. После щелчка по переключателю или ползунку фокус остаётся на нём,
+  /// но забирать у плеера все клавиши он не должен — только свои.
+  function ownKey(e) {
+    const f = e.target.closest && e.target.closest("input, textarea, select, [contenteditable=true]");
+    if (!f) return false;
+    if (f.type === "checkbox") return e.code === "Space";
+    if (f.type === "range") return /^(Arrow|Page|Home|End)/.test(e.code);
+    return true;
+  }
   addEventListener("keydown", (e) => {
     if (MODE === "browser" && e.altKey && e.code === "KeyZ") {
       e.preventDefault();
@@ -2617,13 +2671,14 @@ function main() {
       return;
     }
     if (document.body.classList.contains("closed")) return;
-    if (e.target.closest && e.target.closest("input, select, [contenteditable=true]")) return;
+    if (ownKey(e)) return;
     if ($("#confirm").classList.contains("open")) {
       if (e.key === "Escape") closeConfirm(false);
       return;
     }
     if (mt.key(e)) return;
     if (e.key === "Escape") {
+      if (work.dismiss()) return;
       if ($("#settings").classList.contains("open")) return closeSettings();
       if (S.picked.size) return pickClear();
       if (isFullView()) return setFullView(false);
@@ -2657,6 +2712,9 @@ function main() {
           S.picked = new Set(visible().map((c) => c.path));
           renderClipList();
         }
+        break;
+      case "KeyC":
+        if (e.ctrlKey && !e.repeat) { e.preventDefault(); copySelection(); }
         break;
       case "KeyS":
         if (e.ctrlKey) { e.preventDefault(); exportClip(); }
