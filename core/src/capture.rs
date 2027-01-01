@@ -104,6 +104,9 @@ pub struct CapStats {
     pub losses: u32,
     /// Ошибки при получении кадра.
     pub errors: u32,
+    /// Обновлений рабочего стола, которые Windows слила в полученные кадры: пока кадр
+    /// отпущен, она копирует каждое. Игра рисует 240 к/с, запись берёт 30 — будет 8 на кадр.
+    pub updates: u64,
     pub last_error: String,
 }
 
@@ -269,6 +272,9 @@ impl Duplicator {
                 self.holding = true;
                 self.present_qpc = info.LastPresentTime;
                 self.errors_in_row = 0;
+                if info.LastPresentTime != 0 {
+                    self.stats.updates += u64::from(info.AccumulatedFrames);
+                }
                 self.read_pointer(&dup, &info);
                 match resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
                     Some(tex) => Ok(Frame::New { tex, image: info.LastPresentTime != 0 }),

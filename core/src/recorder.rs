@@ -690,8 +690,10 @@ impl Health {
         let mins = self.since.elapsed().as_secs_f64() / 60.0;
         let err = if cap.last_error.is_empty() { String::new() } else { format!(", последняя ошибка: {}", cap.last_error) };
         crate::util::log(format!(
-            "захват за {mins:.0} мин: кадров с новой картинкой {}, только движений мыши {}, самая долгая пауза картинки {:.0} с, потерь захвата {}, ошибок {}, пересозданий {} (неудачных {}), перезапусков сторожем {}, пропущено кадров видео всего {dropped_total}{err}",
+            "захват за {mins:.0} мин: кадров с новой картинкой {} (обновлений экрана в них {}, по {:.1} на кадр), только движений мыши {}, самая долгая пауза картинки {:.0} с, потерь захвата {}, ошибок {}, пересозданий {} (неудачных {}), перезапусков сторожем {}, пропущено кадров видео всего {dropped_total}{err}",
             self.image_frames,
+            cap.updates,
+            cap.updates as f64 / self.image_frames.max(1) as f64,
             self.pointer_frames,
             self.longest_gap.as_secs_f64(),
             cap.losses,
