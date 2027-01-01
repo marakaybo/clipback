@@ -4,6 +4,7 @@
 use anyhow::{bail, Context, Result};
 use crate::media::MfScope;
 use std::mem::ManuallyDrop;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -31,9 +32,14 @@ const FINISH_LIMIT: Duration = Duration::from_secs(10);
 /// Сколько вызывающий ждёт закрытия кодировщика. Обычно это миллисекунды; дольше —
 /// только если завис драйвер, и тогда закрытие продолжается в фоне.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
+/// Сколько закрытый кодировщик ещё лежит в памяти. «Закончил» NVENC сообщает изнутри своей
+/// работы в очереди пула, а ссылку на кодировщик эта работа не держит: освободить его сразу —
+/// она зайдёт в удалённую критическую секцию, и упадёт весь процесс. Окно — микросекунды
+/// (без паузы падало, с паузой 2 мс — уже нет), остальное — запас на занятый процессор.
+const RELEASE_DELAY: Duration = Duration::from_secs(3);
 
 pub struct Encoder {
-    /// Освобождает `close` и только после того, как кодировщик отдал все кадры.
+    /// Освобождает только `close`.
     mft: ManuallyDrop<Mft>,
     pub name: String,
     need_input: u32,
@@ -319,17 +325,17 @@ impl Drop for Encoder {
         // SAFETY: `mft` больше никто не тронет — `Encoder` уничтожается
         let mft = ManuallyDrop::new(unsafe { ManuallyDrop::take(&mut self.mft) });
         let drained = self.drained;
-        if !within(CLOSE_WAIT, move || close(mft, drained)) {
+        if !within(CLOSE_WAIT, move |done| close(mft, drained, done)) {
             crate::util::log("кодировщик не закрылся за секунду — закрывается в фоне");
         }
     }
 }
 
-/// Закрыть кодировщик. Если в нём остались кадры, сначала даём их доделать: NVENC держит в
-/// очереди пула свою работу, и она заходила в уже удалённую критическую секцию — падал весь
-/// процесс вместе с буфером повтора. Не дождались — оставляем кодировщик в памяти до выхода
-/// из программы: утечка при зависшем драйвере лучше падения.
-fn close(mut mft: ManuallyDrop<Mft>, drained: bool) {
+/// Закрыть кодировщик: дать ему доделать поданные кадры, выключить, отпустить вызывающего
+/// (`done`) и только потом, с запасом по времени, освободить — см. `RELEASE_DELAY`.
+/// Если кодировщик так и не закончил, он остаётся в памяти до выхода из программы:
+/// утечка при зависшем драйвере лучше падения вместе с буфером повтора.
+fn close(mut mft: ManuallyDrop<Mft>, drained: bool, done: Sender<()>) {
     unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let ready = if drained { Ok(()) } else { mft.drain(FINISH_LIMIT, &mut |_| {}) };
@@ -337,10 +343,15 @@ fn close(mut mft: ManuallyDrop<Mft>, drained: bool) {
             Ok(()) => {
                 let _ = mft.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
                 let _ = mft.events.cast::<IMFShutdown>().map(|s| s.Shutdown());
+                let _ = done.send(());
+                std::thread::sleep(RELEASE_DELAY);
                 // SAFETY: дальше `mft` не используется
                 ManuallyDrop::drop(&mut mft);
             }
-            Err(e) => crate::util::log(format!("кодировщик не отдал последние кадры и оставлен в памяти: {e:#}")),
+            Err(e) => {
+                let _ = done.send(());
+                crate::util::log(format!("кодировщик не отдал последние кадры и оставлен в памяти: {e:#}"));
+            }
         }
         if com {
             CoUninitialize();
@@ -348,15 +359,12 @@ fn close(mut mft: ManuallyDrop<Mft>, drained: bool) {
     }
 }
 
-/// Выполнить `work` в отдельном потоке и ждать не дольше `limit`. `false` — не успела
-/// (продолжает сама по себе) или поток не создался; зависший драйвер так не держит программу.
-fn within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let run = move || {
-        work();
-        let _ = tx.send(());
-    };
-    std::thread::Builder::new().name("clipback-encoder-close".into()).spawn(run).is_ok() && rx.recv_timeout(limit).is_ok()
+/// Выполнить `work` в отдельном потоке и ждать, пока она не сообщит «можно идти дальше»,
+/// но не дольше `limit`. `false` — не сообщила (продолжает сама по себе) или поток не
+/// создался; зависший драйвер так не держит программу.
+fn within(limit: Duration, work: impl FnOnce(Sender<()>) + Send + 'static) -> bool {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("clipback-encoder-close".into()).spawn(move || work(tx)).is_ok() && rx.recv_timeout(limit).is_ok()
 }
 
 /// Пометить поток как BT.709, ограниченный диапазон — так плееры не исказят цвета.
