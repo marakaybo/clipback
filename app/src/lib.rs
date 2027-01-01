@@ -737,14 +737,33 @@ fn hide_overlay(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(170));
-        // за это время оверлей могли открыть снова — тогда не прячем
-        if st(&app).overlay_seq.load(Ordering::SeqCst) == seq {
-            if let Some(w) = app.get_webview_window("overlay") {
-                let _ = w.hide();
+        let a = app.clone();
+        // решаем в главном потоке — там же, где оверлей открывают: иначе «спрятать» могло бы
+        // прийти уже после «показать»
+        let _ = app.run_on_main_thread(move || {
+            // за это время оверлей могли открыть снова — тогда не прячем
+            if st(&a).overlay_seq.load(Ordering::SeqCst) == seq {
+                if let Some(w) = a.get_webview_window("overlay") {
+                    let _ = w.hide();
+                    set_page_visible(&w, false);
+                }
+                let _ = a.emit_to("overlay", "overlay-hidden", ());
             }
-            let _ = app.emit_to("overlay", "overlay-hidden", ());
+        });
+    });
+}
+
+/// Сказать WebView2, видна ли страница. Сам он о спрятанном окне не знает и держит для него
+/// видеопамять и кадры, как для видимого.
+fn set_page_visible(w: &tauri::WebviewWindow, on: bool) {
+    let r = w.with_webview(move |p| {
+        if let Err(e) = unsafe { p.controller().SetIsVisible(on) } {
+            log(format!("оверлей: видимость страницы: {e}"));
         }
     });
+    if let Err(e) = r {
+        log(format!("оверлей: {e}"));
+    }
 }
 
 fn toggle_overlay(app: &AppHandle) {
@@ -762,6 +781,7 @@ fn toggle_overlay(app: &AppHandle) {
     let seq = st(app).overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
     // интерфейс оверлея начинает прозрачным и плавно проявляется (см. overlay-shown)
     let _ = app.emit_to("overlay", "overlay-will-show", ());
+    set_page_visible(&w, true);
     show_cloaked(app, &w, move |a| st(a).overlay_seq.load(Ordering::SeqCst) == seq);
     let _ = w.show();
     let _ = w.set_always_on_top(true);
@@ -836,6 +856,7 @@ fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
         }
     });
 
+    set_page_visible(&overlay, false);
     // оверлей не должен попадать в повтор и скриншоты
     if let Ok(h) = overlay.hwnd() {
         indicator::exclude_from_capture(h.0 as isize);
@@ -1358,8 +1379,12 @@ fn start_drag(app: AppHandle, window: tauri::Window, path: String, icon_png_base
             drag::Image::Raw(icon),
             move |result, _| {
                 let dropped = matches!(result, drag::DragResult::Dropped);
-                if from_overlay && !dropped {
-                    toggle_overlay(&a2);
+                if from_overlay {
+                    match a2.get_webview_window("overlay") {
+                        // бросили — оверлей так и остаётся спрятанным
+                        Some(w) if dropped => set_page_visible(&w, false),
+                        _ => toggle_overlay(&a2),
+                    }
                 }
                 let _ = a2.emit("drag-done", dropped);
             },

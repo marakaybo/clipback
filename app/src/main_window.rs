@@ -324,5 +324,21 @@ mod tests {
         destroy(h, old);
         std::thread::sleep(Duration::from_millis(300));
         assert!(h.get_webview_window(LABEL).is_some());
+
+        // спрятанный оверлей знает, что его не видно, а перед показом узнаёт обратное
+        crate::create_overlay(h).unwrap();
+        let w = h.get_webview_window("overlay").unwrap();
+        let state = |want: &'static str| {
+            until(want, 30, || {
+                let (tx, rx) = mpsc::channel();
+                w.eval_with_callback("window.__CLIPBACK_MODE__ + document.visibilityState", move |r| drop(tx.send(r))).unwrap();
+                rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|r| r == format!("\"overlay{want}\""))
+            })
+        };
+        state("hidden");
+        crate::set_page_visible(&w, true);
+        state("visible");
+        crate::set_page_visible(&w, false);
+        state("hidden");
     }
 }
