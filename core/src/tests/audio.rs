@@ -192,6 +192,18 @@ fn stereo_from_formats() {
     assert!((l - 0.707).abs() < 1e-3 && (r - 0.707).abs() < 1e-3);
 }
 
+#[test]
+fn quiet_system_is_normal_but_silent_microphone_is_not() {
+    let st = PlaceStats { sent: 0, silence: 300 * RATE as i64, dropped: 0 };
+    assert!(!Diag::is_bad(&SourceKind::System, &st, 0), "ничего не играет");
+    assert!(!Diag::is_bad(&SourceKind::App("a.exe".into()), &st, 0));
+    assert!(Diag::is_bad(&SourceKind::Mic(None), &st, 0));
+    let ok = PlaceStats { sent: 300 * RATE as i64, ..Default::default() };
+    assert!(!Diag::is_bad(&SourceKind::Mic(None), &ok, 0));
+    assert!(Diag::is_bad(&SourceKind::Mic(None), &ok, 1), "переоткрывали");
+    assert!(Diag::is_bad(&SourceKind::System, &PlaceStats { dropped: 2 * RATE as i64, ..ok }, 0));
+}
+
 /// Диагностика: насколько часы микрофона расходятся с часами системы и что с этим
 /// делала старая расстановка кусков. Запуск: cargo test --release mic_clock_drift -- --ignored --nocapture
 #[test]

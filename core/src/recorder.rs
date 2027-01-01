@@ -283,7 +283,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     // экрана) — ошибок нет, а новых кадров тоже нет, и в повтор шла одна и та же картинка.
     // Если экран давно не обновлялся, а на мониторе игра во весь экран, — перезапускаем захват
     // (когда именно — см. `FreezeWatch`).
-    // Раз в 10 минут пишем в журнал сводку: по ней видно, что происходило с захватом.
+    // Раз в 10 минут проверяем, что происходило с захватом; сводка в журнал — по `LogPace`.
     let mon_rect = unsafe { g.output.GetDesc() }.map(|d| d.DesktopCoordinates).unwrap_or_default();
     let mut freeze = FreezeWatch::new(Instant::now());
     let mut last_watch = Instant::now();
@@ -292,6 +292,8 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     // игра, которая сейчас не попадает в захват (о ней уже сообщили)
     let mut blocked: Option<String> = None;
     let mut health = Health::new();
+    let mut health_checked = Instant::now();
+    let mut health_pace = crate::util::LogPace::default();
 
     let frame_ns = 1_000_000_000u64 / fps as u64;
     let mut idx = 0i64;
@@ -494,11 +496,11 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             if freeze.should_restart(last_watch) && !dup.waiting() {
                 if let Some(title) = crate::util::fullscreen_window_on(mon_rect) {
                     let stale = freeze.still(last_watch);
-                    freeze.restarted(last_watch);
+                    let n = freeze.restarted(last_watch);
                     health.kicks += 1;
                     dup.restart();
-                    // в журнал — не чаще раза в 5 минут
-                    if stale_note.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
+                    // в журнал — первый перезапуск подряд и не чаще раза в 5 минут
+                    if n == 1 && stale_note.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
                         stale_note = Some(Instant::now());
                         stale_logged = true;
                         crate::util::log(format!(
@@ -537,9 +539,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                 crate::util::log(format!("захват: кадры снова идут (игра «{game}»)"));
                 let _ = events.send(Event::CaptureOk);
             }
-            if health.since.elapsed() >= crate::audio::Diag::every() * 2 {
-                health.report(&mut dup.stats, dropped);
-                health = Health::new();
+            if health_checked.elapsed() >= crate::audio::Diag::every() * 2 {
+                health_checked = Instant::now();
+                if health_pace.due(dup.stats.bad(), health_checked, crate::util::log_remind()) {
+                    health.report(&mut dup.stats, dropped);
+                    health = Health::new();
+                }
             }
         }
         let remaining = due - crate::audio::qpc_now();
@@ -671,7 +676,7 @@ impl Drop for Finishing {
     }
 }
 
-/// Сводка о захвате за 10 минут — в журнал.
+/// Сводка о захвате с прошлой такой строки — в журнал.
 struct Health {
     since: Instant,
     /// Кадров с новой картинкой и кадров, где сдвинулась только мышь.

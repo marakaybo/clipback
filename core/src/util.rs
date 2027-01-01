@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
@@ -14,6 +15,36 @@ pub fn log(msg: impl AsRef<str>) {
     match LOGGER.get() {
         Some(f) => f(msg.as_ref()),
         None => eprintln!("{}", msg.as_ref()),
+    }
+}
+
+/// Когда периодическая сводка попадает в журнал: первая, при переходе «хорошо» ↔ «плохо»
+/// и дальше раз в час. Раньше сводки были 97 % журнала и за две недели вытесняли из него
+/// настоящие ошибки.
+#[derive(Default)]
+pub(crate) struct LogPace {
+    last: Option<Instant>,
+    bad: bool,
+}
+
+impl LogPace {
+    /// `remind` — через сколько повторить, если ничего не изменилось (см. `log_remind`).
+    pub(crate) fn due(&mut self, bad: bool, now: Instant, remind: Duration) -> bool {
+        if self.bad == bad && self.last.is_some_and(|t| now.duration_since(t) < remind) {
+            return false;
+        }
+        self.last = Some(now);
+        self.bad = bad;
+        true
+    }
+}
+
+/// Раз в час; с CLIPBACK_DIAG_SECS (проверка вручную) — каждую сводку.
+pub(crate) fn log_remind() -> Duration {
+    if std::env::var_os("CLIPBACK_DIAG_SECS").is_some() {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(3600)
     }
 }
 

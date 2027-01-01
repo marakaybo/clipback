@@ -77,12 +77,13 @@ impl FreezeWatch {
         self.still(now) > STILL && self.last_restart.is_none_or(|t| now.duration_since(t) > Self::pause(self.restarts))
     }
 
-    /// Захват перезапущен.
-    pub(crate) fn restarted(&mut self, now: Instant) {
+    /// Захват перезапущен. Возвращает, который это перезапуск подряд.
+    pub(crate) fn restarted(&mut self, now: Instant) -> u32 {
         self.still_since.get_or_insert(self.last_image);
         self.last_restart = Some(now);
         self.restarts += 1;
         self.recent.clear();
+        self.restarts
     }
 }
 

@@ -438,9 +438,7 @@ pub fn spawn_source(index: usize, kind: SourceKind, mic: MicLink, t0: i64, out: 
                         if is_mic {
                             mic.tell(watch.idle(Instant::now()));
                         }
-                        if diag.since.elapsed() >= Diag::every() {
-                            diag.report(&kind, &mut placer);
-                        }
+                        diag.report(&kind, &mut placer);
                     }
                 }
             }
@@ -662,8 +660,9 @@ struct Opened {
     dev_id: String,
     event: Option<windows::Win32::Foundation::HANDLE>,
     pid: u32,
-    /// Для микрофона: выбранный это или замена, и его имя.
-    mic: Option<(MicState, String)>,
+    /// Имя устройства и, для микрофона, выбранный это или замена.
+    name: String,
+    mic: Option<MicState>,
 }
 
 unsafe fn open(kind: &SourceKind, mic_name: Option<&str>, en: &IMMDeviceEnumerator) -> Result<Opened> {
@@ -693,7 +692,7 @@ unsafe fn open(kind: &SourceKind, mic_name: Option<&str>, en: &IMMDeviceEnumerat
             .context("захват приложения не открылся")?;
         let ev = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(ev)?;
-        return Ok(Opened { client, fmt: Fmt::F32, rate: RATE, ch: 2, block: 8, dev_id: String::new(), event: Some(ev), pid, mic: None });
+        return Ok(Opened { client, fmt: Fmt::F32, rate: RATE, ch: 2, block: 8, dev_id: String::new(), event: Some(ev), pid, name: exe.clone(), mic: None });
     }
     let (device, flow, state) = match kind {
         SourceKind::System => (en.GetDefaultAudioEndpoint(eRender, eConsole)?, eRender, None),
@@ -712,15 +711,15 @@ unsafe fn open(kind: &SourceKind, mic_name: Option<&str>, en: &IMMDeviceEnumerat
     CoTaskMemFree(Some(mix as *const _));
     let (fmt, rate, ch, block) = parsed?;
     init.context("устройство не открылось")?;
-    let name = device_name(&device);
-    crate::util::log(format!("звук ({}): открыт «{name}», {rate} Гц, каналов {ch}, {fmt:?}", kind.describe()));
-    Ok(Opened { client, fmt, rate, ch, block, dev_id, event: None, pid: 0, mic: state.map(|s| (s, name)) })
+    Ok(Opened { client, fmt, rate, ch, block, dev_id, event: None, pid: 0, name: device_name(&device), mic: state })
 }
 
-/// Сводка об источнике звука раз в 5 минут — по ней видно, на каком шаге пропадает звук:
-/// не приходит от устройства, приходит нулями, выбрасывается при расстановке или тонет в тишине.
+/// Сводка об источнике звука — по ней видно, на каком шаге пропадает звук: не приходит от
+/// устройства, приходит нулями, выбрасывается при расстановке или тонет в тишине.
+/// Проверяем раз в 5 минут, в журнал пишем по `LogPace`; в строке — всё с прошлой строки.
 pub struct Diag {
     since: Instant,
+    checked: Instant,
     /// Кадров от устройства (в его частоте) и сама частота.
     frames: u64,
     rate: u32,
@@ -730,8 +729,9 @@ pub struct Diag {
     /// Пик сырого сигнала до усиления.
     peak: f32,
     reopens: u32,
-    /// Когда сводка последний раз попала в журнал.
-    logged: Option<Instant>,
+    pace: crate::util::LogPace,
+    /// Последняя запись «открыт …»: уснувший микрофон открывается каждые 2 с.
+    opened: Option<(String, Instant)>,
 }
 
 impl Diag {
@@ -742,19 +742,37 @@ impl Diag {
     }
 
     pub fn new() -> Self {
-        Self { since: Instant::now(), frames: 0, rate: RATE, packets: 0, silent_packets: 0, peak: 0.0, reopens: 0, logged: None }
+        let now = Instant::now();
+        Self { since: now, checked: now, frames: 0, rate: RATE, packets: 0, silent_packets: 0, peak: 0.0, reopens: 0, pace: Default::default(), opened: None }
     }
 
-    fn report(&mut self, kind: &SourceKind, p: &mut Placer) {
-        let secs = |f: i64| f as f64 / RATE as f64;
-        let st = std::mem::take(&mut p.stats);
-        // всё в порядке — сводка раз в 30 мин, а не каждые 5 (журнал иначе наполовину из них)
-        let odd = st.silence > RATE as i64 || st.dropped > RATE as i64 || self.reopens > 0;
-        let logged = self.logged;
-        if !odd && logged.is_some_and(|t| t.elapsed() < Self::every() * 6) {
-            *self = Self { logged, ..Self::new() };
+    /// Открыли источник — в журнал, но одно и то же не чаще раза в 10 минут.
+    fn note_open(&mut self, text: String) {
+        if self.opened.as_ref().is_some_and(|(t, at)| *t == text && at.elapsed() < Duration::from_secs(600)) {
             return;
         }
+        crate::util::log(&text);
+        self.opened = Some((text, Instant::now()));
+    }
+
+    /// Звук этого источника заметно пострадал? У системы и приложений тишина — норма:
+    /// когда ничего не играет, Windows не присылает ничего.
+    fn is_bad(kind: &SourceKind, st: &PlaceStats, reopens: u32) -> bool {
+        let second = RATE as i64;
+        st.dropped > second || reopens > 0 || (matches!(kind, SourceKind::Mic(_)) && st.silence > second)
+    }
+
+    /// Вызывается постоянно; сама решает, пора ли проверять и писать.
+    fn report(&mut self, kind: &SourceKind, p: &mut Placer) {
+        if self.checked.elapsed() < Self::every() {
+            return;
+        }
+        self.checked = Instant::now();
+        if !self.pace.due(Self::is_bad(kind, &p.stats, self.reopens), self.checked, crate::util::log_remind()) {
+            return;
+        }
+        let secs = |f: i64| f as f64 / RATE as f64;
+        let st = std::mem::take(&mut p.stats);
         let peak_db = if self.peak > 0.0 { format!("{:.0} дБ", 20.0 * self.peak.log10()) } else { "ноль".into() };
         crate::util::log(format!(
             "звук ({}) за {:.0} мин: от устройства {:.1} с в {} пакетах (с пометкой «тишина» {}), пик {:.4} ({peak_db}); в запись {:.1} с, вставлено тишины {:.1} с, выброшено {:.1} с, поправка часов {:+.0} ppm, переоткрытий {}",
@@ -770,7 +788,7 @@ impl Diag {
             p.correction() * 1e6,
             self.reopens,
         ));
-        *self = Self { logged: Some(Instant::now()), ..Self::new() };
+        *self = Self { rate: self.rate, pace: std::mem::take(&mut self.pace), opened: self.opened.take(), ..Self::new() };
     }
 }
 
@@ -837,12 +855,13 @@ fn run_source(
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let o = open(kind, mic.name.as_deref(), &en)?;
-        if let Some((state, name)) = &o.mic {
-            watch.opened(*state, name.clone());
+        if let Some(state) = o.mic {
+            watch.opened(state, o.name.clone());
         }
-        if let SourceKind::App(exe) = kind {
-            crate::util::log(format!("звук: пишу приложение {exe} (pid {})", o.pid));
-        }
+        diag.note_open(match kind {
+            SourceKind::App(exe) => format!("звук: пишу приложение {exe} (pid {})", o.pid),
+            _ => format!("звук ({}): открыт «{}», {} Гц, каналов {}, {:?}", kind.describe(), o.name, o.rate, o.ch, o.fmt),
+        });
         let cap: IAudioCaptureClient = o.client.GetService()?;
         o.client.Start()?;
 
@@ -927,9 +946,7 @@ fn run_source(
                     diag.reopens += 1;
                     return Ok(());
                 }
-                if diag.since.elapsed() >= Diag::every() {
-                    diag.report(kind, placer);
-                }
+                diag.report(kind, placer);
                 if last_check.elapsed() > Duration::from_secs(2) {
                     last_check = Instant::now();
                     match kind {

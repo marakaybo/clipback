@@ -50,3 +50,25 @@ fn maximized_window_with_caption_is_not_fullscreen() {
     assert!(!plain_maximized(0x9700_0000), "игра без рамки, созданная поверх развёрнутого окна");
     assert!(!plain_maximized(0x9400_0000), "WS_POPUP — обычный полноэкранный режим");
 }
+
+#[test]
+fn periodic_log_lines_come_on_change_and_hourly() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let t = Instant::now();
+    // сутки проверок раз в 5 минут; с 10-го по 15-й час микрофон не работает
+    let mut pace = LogPace::default();
+    let lines = (0..24 * 12)
+        .filter(|i| pace.due((120..180).contains(i), t + Duration::from_secs(300) * *i as u32, HOUR))
+        .count();
+    assert!((24..=28).contains(&lines), "строк за сутки: {lines} (раньше 288)");
+
+    let mut pace = LogPace::default();
+    let at = |m: u64| t + Duration::from_secs(m * 60);
+    assert!(pace.due(false, at(0), HOUR), "первая сводка — сразу");
+    assert!(!pace.due(false, at(5), HOUR));
+    assert!(pace.due(true, at(10), HOUR), "стало плохо");
+    assert!(!pace.due(true, at(15), HOUR));
+    assert!(pace.due(true, at(70), HOUR), "всё ещё плохо — напоминание");
+    assert!(pace.due(false, at(75), HOUR), "снова хорошо");
+    assert!(pace.due(false, at(75), Duration::ZERO), "CLIPBACK_DIAG_SECS пишет всё");
+}

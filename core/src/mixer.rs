@@ -468,8 +468,9 @@ fn mixer_loop(mut lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, live
     let mut voice: Vec<Option<crate::voicemix::VoiceMix>> = lay.tracks.iter().map(|t| (t.sources.len() == 2).then(crate::voicemix::VoiceMix::new)).collect();
     let mut gain = live_gain.get();
     let mut packets = Vec::new();
-    // сводка раз в 5 минут: какой звук на самом деле ушёл в каждую дорожку файла
+    // сводка: какой звук на самом деле ушёл в каждую дорожку файла (первая — через 5 минут, дальше раз в час)
     let mut report_at = Instant::now();
+    let mut report_every = audio::Diag::every();
     let mut track_peak = vec![0f32; lay.tracks.len()];
     let mut track_secs = vec![0f64; lay.tracks.len()];
 
@@ -526,9 +527,10 @@ fn mixer_loop(mut lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, live
                 }
             }
         }
-        if report_at.elapsed() >= audio::Diag::every() {
+        if report_at.elapsed() >= report_every {
             let mins = report_at.elapsed().as_secs_f64() / 60.0;
             report_at = Instant::now();
+            report_every = audio::Diag::every().max(crate::util::log_remind());
             let parts: Vec<String> = lay
                 .tracks
                 .iter()

@@ -110,6 +110,13 @@ pub struct CapStats {
     pub last_error: String,
 }
 
+impl CapStats {
+    /// С захватом что-то не так. Одна-две потери — обычный Alt+Tab или смена режима экрана.
+    pub(crate) fn bad(&self) -> bool {
+        self.errors > 0 || self.reset_fails > 0 || self.losses >= 5
+    }
+}
+
 /// Текст ошибки одной строкой с кодом (у DXGI он многострочный: «…Включите уровень отладки D3D…»).
 fn describe(e: &windows::core::Error) -> String {
     let msg = e.message();
