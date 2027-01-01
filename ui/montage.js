@@ -98,6 +98,7 @@
   };
 
   /// История правок. Плеер хранит список кусков или границы обычного отрезка.
+  const KEEP = 50;
   function History() {
     return {
       cur: null,
@@ -121,6 +122,16 @@
         this.undo.push(this.cur);
         this.cur = this.redo.pop();
         return true;
+      },
+      /// Снимок для возврата к клипу. Списки кусков не меняются на месте — копируем только ссылки.
+      dump() {
+        return { cur: this.cur, undo: this.undo.slice(-KEEP), redo: this.redo.slice(-KEEP) };
+      },
+      load(d) {
+        this.cur = d.cur;
+        this.undo = d.undo.slice();
+        this.redo = d.redo.slice();
+        return this;
       },
     };
   }
@@ -465,6 +476,12 @@
       M.sel = -1;
       M.selecting = false;
     }
+    const dump = () => ({ ...M.hist.dump(), anchor: M.anchor });
+    function load(d) {
+      reset();
+      M.hist.load(d);
+      M.anchor = d.anchor ?? null;
+    }
 
     // ---------- сохранение ----------
     async function save() {
@@ -562,6 +579,8 @@
         if (active() && isVideo() && S.exportQuality === "original") $("#quality-hint").textContent = "Как в оригинале, видео пересобирается видеокартой";
       },
       reset,
+      dump,
+      load,
       save,
     };
   }

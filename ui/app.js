@@ -150,6 +150,32 @@ function main() {
   // видео отпущено, пока окно спрятано (см. parkMedia)
   let parked = false;
 
+  // Незаконченные правки клипов (ui/edits.js) и место, где остановились. Главное окно
+  // в трее могут и вовсе закрыть — при следующем открытии всё возвращается.
+  const SESSION = "clipback.session";
+  let session = null;
+  try {
+    session = MODE === "overlay" ? null : JSON.parse(localStorageGet(SESSION));
+  } catch {} // запись испорчена — начинаем с чистого листа
+  const edits = Edits.create((session && session.edits) || []);
+  let opened = { inT: 0, outT: 0 }; // отрезок, с которым клип открылся
+  const editState = () => ({ inT: S.inT, outT: S.outT, t: S.t, trackOn: { ...S.trackOn }, trackVol: { ...S.trackVol }, montage: mt.dump() });
+  const editable = () => !!S.clip && S.clip.kind === "video" && !S.clip.broken;
+  const hasEdits = () => editable() && Edits.changed(opened, editState());
+  function keepEdits() {
+    if (!editable()) return;
+    if (hasEdits()) edits.put(S.clip, editState());
+    else edits.drop(S.clip.path);
+  }
+  function saveSession() {
+    if (MODE === "overlay") return;
+    keepEdits();
+    localStorageSet(SESSION, JSON.stringify({
+      at: Date.now(), path: S.clip && S.clip.path, t: S.t, filter: S.filter, game: S.game || null, favOnly: !!S.favOnly, edits: edits.dump(),
+    }));
+  }
+  addEventListener("pagehide", saveSession);
+
   // ---------- уведомления в окне ----------
   // action: { label, run, ms } — кнопка в уведомлении (например, «Вернуть»)
   function toast(title, sub = "", icon = "info", action = null) {
@@ -474,6 +500,18 @@ function main() {
     }
   });
 
+  // Команда сама меняет файлы и сообщает об этом раньше, чем вернёт ответ. Список в этот миг
+  // не трогаем: открытого клипа в нём уже нет, и на экране мелькнул бы чужой.
+  let fileOps = 0;
+  async function fileOp(cmd, args) {
+    fileOps++;
+    try {
+      return await api.call(cmd, args);
+    } finally {
+      fileOps--;
+    }
+  }
+
   async function loadClips(selectPath) {
     if (winHidden) {
       clipsDirty = true;
@@ -486,9 +524,22 @@ function main() {
     // список мог измениться (удалили, обрезали, сохранили) — перестраиваем его всегда;
     // готовые превью встают на место из памяти, без мигания
     renderClipList();
-    // новый повтор выделяем, только если пользователь сейчас ничего не смотрит и не режет
-    if (!selectPath && S.pendingSelect && !S.playing && !S.busy && list.some((c) => samePath(c.path, S.pendingSelect))) {
+    // новый повтор выделяем, только если пользователь сейчас ничего не смотрит и не режет;
+    // если окно было спрятано — выделяем всегда: правки прежнего клипа запомнены
+    const editing = S.pendingSeen && hasEdits();
+    if (!selectPath && S.pendingSelect && !S.playing && !S.busy && !editing && list.some((c) => samePath(c.path, S.pendingSelect))) {
       selectPath = S.pendingSelect;
+    }
+    // окно открыли заново: тот же клип на том же месте, если за это время не появилось новых
+    const back = session;
+    session = null;
+    if (back && !selectPath && !S.clip && list.every((c) => c.modified <= back.at)) {
+      const c = list.find((x) => samePath(x.path, back.path));
+      if (c) {
+        selectClip(c, true);
+        if (c.kind === "video" && !c.broken) seek(back.t);
+        return renderFooter();
+      }
     }
     if (list.some((c) => samePath(c.path, S.pendingSelect))) S.pendingSelect = null;
     const keep = selectPath || (S.clip && S.clip.path);
@@ -992,7 +1043,10 @@ function main() {
     const gone = fromReload && S.clip && !S.clips.some((x) => x.path === S.clip.path);
     if ((!c || !S.clip || c.path !== S.clip.path) && leaveEditor(() => selectClip(c, fromReload), gone)) return;
     const same = S.clip && c && S.clip.path === c.path && S.clip.modified === c.modified;
-    if (!same) video.removeAttribute("poster");
+    if (!same) {
+      keepEdits();
+      video.removeAttribute("poster");
+    }
     parked = false;
     S.clip = c;
     // открытая скрытая запись снова прячется, как только выбрали другой клип
@@ -1048,6 +1102,12 @@ function main() {
       S.outT = c.duration;
       S.inT = last30 ? Math.max(0, c.duration - 30) : 0;
       S.t = S.inT;
+      opened = { inT: S.inT, outT: S.outT };
+    }
+    const edit = same ? null : edits.get(c);
+    if (edit) {
+      Object.assign(S, { inT: edit.inT, outT: edit.outT, t: edit.t, trackOn: { ...edit.trackOn }, trackVol: { ...edit.trackVol } });
+      mt.load(edit.montage);
     }
     openVideo(c);
     $("#tc-dur").textContent = fmt(c.duration);
@@ -1747,7 +1807,7 @@ function main() {
       work.fail();
       if (cancelled(e)) toast("Сохранение отменено", replace ? "Клип остался как был" : "", "info");
       else toast("Не удалось сохранить отрезок", String(e), "error");
-      if (replace) selectClip(c);
+      if (replace) selectClip(c, true); // отрезок остаётся выделенным
     } finally {
       workDone();
     }
@@ -1929,7 +1989,10 @@ function main() {
     try {
       const r = await api.call("delete_clips", { paths: [...paths] });
       S.picked.clear();
-      if (current) S.clip = null;
+      if (current) {
+        keepEdits(); // клип могут вернуть из корзины
+        S.clip = null;
+      }
       const title = r.count === 1 ? "В корзине" : `В корзине: ${r.count} шт.`;
       const sub = r.count === 1 ? clipTitle(list[0]) : mb(r.bytes);
       toast(title, sub, "trash", {
@@ -1949,7 +2012,7 @@ function main() {
       await loadClips(current ? next && next.path : S.clip && S.clip.path);
     } catch (e) {
       toast("Не удалось удалить", String(e), "error");
-      if (current && list.length === 1) selectClip(list[0]);
+      if (current && S.clip) selectClip(S.clip, true);
     }
   }
   $("#btn-delete").onclick = () => deleteClip();
@@ -1978,9 +2041,15 @@ function main() {
       return;
     }
     try {
-      const e = await api.call("rename_clip", { path: c.path, name });
+      const e = await fileOp("rename_clip", { path: c.path, name });
       thumbs.forget(c.path);
-      await loadClips(e.path);
+      edits.move(c.path, e);
+      // тот же клип под новым именем: отрезок, монтаж и место остаются
+      if (S.clip === c) {
+        if (S.unveiled === c.path) S.unveiled = e.path;
+        S.clip = { ...c, path: e.path, name: e.name, modified: e.modified };
+        await loadClips(e.path);
+      } else await loadClips();
     } catch (err) {
       toast("Не удалось переименовать", String(err), "error");
       title.textContent = clipTitle(c);
@@ -2613,7 +2682,10 @@ function main() {
     S.state.diskFree = x.diskFree;
     renderState(true);
   });
-  const clipsChanged = () => loadClips().catch(() => {});
+  const clipsChanged = () => {
+    if (fileOps) clipsDirty = true;
+    else loadClips().catch(() => {});
+  };
   function winShown() {
     if (!winHidden) return;
     winHidden = false;
@@ -2633,6 +2705,7 @@ function main() {
       renderVeil();
     }
     parkMedia();
+    saveSession();
   }
   api.on("clips-changed", clipsChanged);
   api.on("main-shown", winShown);
@@ -2647,6 +2720,7 @@ function main() {
   api.on("clip-saved", (path) => {
     if (MODE === "browser") toast("Повтор сохранён", "", "replay");
     S.pendingSelect = path;
+    S.pendingSeen = !winHidden;
     clipsChanged();
   });
   api.on("overlay-will-show", () => document.documentElement.classList.remove("overlay-open"));
@@ -2679,6 +2753,12 @@ function main() {
   $("#backdrop").addEventListener("pointerdown", () => call("hide_overlay_cmd"));
 
   // ---------- старт ----------
+  if (session) {
+    S.filter = ["video", "shot"].includes(session.filter) ? session.filter : "all";
+    S.game = session.game || null;
+    S.favOnly = !!session.favOnly;
+    $$("#clip-filter .seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.f === S.filter));
+  }
   (async () => {
     renderVolume();
     resizeCanvas();
