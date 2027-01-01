@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="widgets.css">
   <link rel="stylesheet" href="montage.css">
   <script>
-    // режим задаёт приложение: window | overlay | toast; в обычном браузере — демо
+    // режим задаёт приложение: window | overlay; в обычном браузере — демо
     document.documentElement.dataset.mode = window.__CLIPBACK_MODE__ || "browser";
     // в демо оверлей сразу открыт; в приложении он проявляется по Alt+Z
     if (!window.__CLIPBACK_MODE__) document.documentElement.classList.add("overlay-open");
@@ -18,14 +18,6 @@
   <!-- Демо в браузере: имитация игры под оверлеем -->
   <canvas id="game-bg"></canvas>
   <div class="game-hint" id="game-hint">Нажмите <kbd>Alt</kbd>+<kbd>Z</kbd>, чтобы открыть оверлей</div>
-
-  <!-- Окно-уведомление (режим toast) -->
-  <div class="toast-root" id="toast-root">
-    <div class="toast solo" id="toast-solo">
-      <div class="ticon" id="toast-solo-icon"></div>
-      <div class="toast-text"><b id="toast-solo-title"></b><small id="toast-solo-sub"></small></div>
-    </div>
-  </div>
 
   <div class="backdrop" id="backdrop"></div>
 
@@ -96,8 +88,8 @@
         <div class="clip-list" id="clip-list"></div>
         <div class="pick-bar" id="pick-bar" hidden>
           <span id="pick-info"></span>
-          <button class="btn btn-ghost sm-btn" id="pick-hide" title="Скрыть выбранные — превью будет размыто">Скрыть</button>
-          <button class="btn btn-ghost sm-btn" id="pick-one" title="Копии рядом с клипами: голос и игра на одной звуковой дорожке — для Discord, Telegram и плееров" hidden>Одна дорожка</button>
+          <button class="icon-btn sm hide-btn" id="pick-hide"><svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a14 14 0 0 1-3.2 4.2M6.6 6.6A14 14 0 0 0 2 12c1 2.5 5 7 10 7a9.6 9.6 0 0 0 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
+          <button class="icon-btn sm" id="pick-one" title="Сохранить копии в одну дорожку — для Discord и Telegram" aria-label="Сохранить копии в одну дорожку" hidden><svg viewBox="0 0 24 24"><path d="M3 6h3c5 0 5 6 10 6h5M3 18h3c5 0 5-6 10-6M18 9l3 3-3 3"/></svg></button>
           <button class="btn btn-ghost sm-btn danger-btn" id="pick-delete">В корзину</button>
           <button class="icon-btn sm" id="pick-clear" title="Снять выделение (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
@@ -117,9 +109,6 @@
             <div class="player-head-actions">
               <button class="icon-btn sm hide-btn" id="btn-hide" title="Скрыть запись — превью будет размыто"><svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a14 14 0 0 1-3.2 4.2M6.6 6.6A14 14 0 0 0 2 12c1 2.5 5 7 10 7a9.6 9.6 0 0 0 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
               <button class="icon-btn sm star-btn" id="btn-fav" title="В избранное — автоочистка не тронет"><svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></button>
-              <button class="icon-btn sm" id="btn-copy" title="Копировать весь клип для отправки с одной звуковой дорожкой">
-                <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>
-              </button>
               <button class="icon-btn sm" id="btn-reveal" title="Показать в папке">
                 <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               </button>
@@ -141,18 +130,17 @@
             <div class="veil" id="veil">
               <div class="veil-icon"><svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a14 14 0 0 1-3.2 4.2M6.6 6.6A14 14 0 0 0 2 12c1 2.5 5 7 10 7a9.6 9.6 0 0 0 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></div>
               <b>Скрытая запись</b>
-              <span>Превью размыто от чужих глаз</span>
               <button class="btn btn-accent" id="veil-show">Показать</button>
             </div>
             <div class="work" id="work" role="status" aria-live="polite" hidden>
               <div class="work-box">
-                <div class="work-head"><b class="work-name"></b><span class="work-pct mono"></span></div>
+                <div class="work-head"><b class="work-name"></b><span class="work-pct mono"></span><button class="icon-btn sm work-close" title="Закрыть (Esc)" aria-label="Закрыть" hidden><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
                 <div class="progress"><div class="progress-fill"></div></div>
                 <div class="work-sub" hidden></div>
                 <div class="work-actions">
                   <button class="btn btn-ghost work-cancel">Отмена</button>
-                  <button class="btn btn-ghost work-close" hidden>Закрыть</button>
-                  <button class="btn btn-accent work-reveal" hidden>Показать в папке</button>
+                  <button class="btn btn-ghost work-reveal" hidden>Показать в папке</button>
+                  <button class="btn btn-accent work-copy" hidden>Копировать</button>
                 </div>
               </div>
             </div>
@@ -164,7 +152,7 @@
               <svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/></svg>
               <span>Редактировать</span>
             </button>
-            <button class="btn btn-ghost" id="btn-shot-copy" title="Копировать изображение">
+            <button class="btn btn-ghost" id="btn-shot-copy" title="Ctrl+C">
               <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>
               <span>Копировать</span>
             </button>
@@ -206,8 +194,8 @@
               <span class="muted mono" id="sel-range"></span>
             </div>
             <div class="tl-tools">
-              <button class="chip" id="btn-in" title="I">Начало здесь</button>
-              <button class="chip" id="btn-out" title="O">Конец здесь</button>
+              <button class="chip" id="btn-in" title="Начало отрезка (I)">Начало здесь</button>
+              <button class="chip" id="btn-out" title="Конец отрезка (O)">Конец здесь</button>
               <span class="tools-sep"></span>
               <button class="chip" id="btn-last30">Последние 30 с</button>
               <button class="chip" id="btn-reset">Весь клип</button>
@@ -257,7 +245,6 @@
           </div>
           <div class="ed-stage" id="ed-stage"><canvas id="ed-canvas"></canvas></div>
           <div class="ed-bottom">
-            <span class="ed-hint" id="ed-hint"></span>
             <span class="mono muted ed-size" id="ed-size-info"></span>
             <div class="row-btns" id="ed-crop-bar" hidden>
               <button class="btn btn-ghost" id="ed-crop-reset">Вся картинка</button>
@@ -276,64 +263,66 @@
 
       <!-- Сохранение отрезка -->
       <aside class="export panel" id="export">
-        <div class="panel-head"><span>Отрезок</span></div>
+        <div class="export-body">
+          <div class="panel-head"><span>Отрезок</span></div>
 
-        <div class="field">
-          <label>Сохранить</label>
-          <div class="radio-cards" id="save-mode">
-            <button class="rcard active" data-m="copy"><b>Как копию</b><small>Оригинал останется</small></button>
-            <button class="rcard" data-m="replace"><b>Заменить</b><small>Останется только отрезок</small></button>
+          <div class="field">
+            <label>Качество</label>
+            <div class="seg full" id="export-quality">
+              <button class="seg-btn" data-q="original" title="Без потерь, мгновенно">Оригинал</button>
+              <button class="seg-btn" data-q="high">Высокое</button>
+              <button class="seg-btn" data-q="medium">Среднее</button>
+              <button class="seg-btn" data-q="low">Низкое</button>
+              <button class="seg-btn wide" data-q="discord">Под размер · Discord</button>
+            </div>
+            <div class="size-row" id="discord-sizes" hidden>
+              <button class="chip" data-mb="10" title="Старый бесплатный лимит — подходит всем">10 МБ</button>
+              <button class="chip" data-mb="20" title="Бесплатный Discord (2026)">20 МБ</button>
+              <button class="chip" data-mb="50" title="Nitro Basic">50 МБ</button>
+              <button class="chip" data-mb="500" title="Nitro">500 МБ</button>
+              <label class="size-own" title="Свой лимит"><input type="number" id="discord-own" min="1" max="10000" step="1" aria-label="Свой лимит, МБ"><span>МБ</span></label>
+            </div>
+            <div class="hint" id="quality-hint" hidden></div>
+          </div>
+
+          <div class="field">
+            <label>Сохранить</label>
+            <div class="seg full" id="save-mode">
+              <button class="seg-btn active" data-m="copy" title="Оригинал останется">Как копию</button>
+              <button class="seg-btn" data-m="replace" title="В клипе останется только отрезок">Заменить клип</button>
+            </div>
+          </div>
+
+          <div class="field" id="sound-export-field">
+            <label id="sound-export-label">Звук в файле</label>
+            <div class="seg full" id="sound-export-mode" role="group" aria-labelledby="sound-export-label">
+              <button class="seg-btn" data-mode="separate">Раздельно</button>
+              <button class="seg-btn" data-mode="mix">В одну дорожку</button>
+            </div>
+            <div class="hint" id="sound-export-result" aria-live="polite" hidden></div>
           </div>
         </div>
-
-        <div class="field">
-          <label>Качество</label>
-          <div class="seg full" id="export-quality">
-            <button class="seg-btn" data-q="original">Оригинал</button>
-            <button class="seg-btn" data-q="high">Высокое</button>
-            <button class="seg-btn" data-q="medium">Среднее</button>
-            <button class="seg-btn" data-q="low">Низкое</button>
-            <button class="seg-btn wide" data-q="discord">Под размер · Discord</button>
+        <div class="export-foot">
+          <div class="estimate">
+            <div><span class="muted">Длина</span><b id="est-len">0:00</b></div>
+            <div><span class="muted">≈ Размер</span><b id="est-size">0 МБ</b></div>
           </div>
-          <div class="size-row" id="discord-sizes" hidden>
-            <button class="chip" data-mb="10" title="Старый бесплатный лимит — подходит всем">10 МБ</button>
-            <button class="chip" data-mb="20" title="Бесплатный Discord (2026)">20 МБ</button>
-            <button class="chip" data-mb="50" title="Nitro Basic">50 МБ</button>
-            <button class="chip" data-mb="500" title="Nitro">500 МБ</button>
-            <label class="size-own" title="Свой лимит"><input type="number" id="discord-own" min="1" max="10000" step="1" aria-label="Свой лимит, МБ"><span>МБ</span></label>
+
+          <button class="btn btn-accent wide" id="btn-copy" title="Выделенное — одним файлом в буфер обмена (Ctrl+C)">
+            <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>
+            Копировать
+          </button>
+          <div class="save-row">
+            <!-- подсказка на обёртке: у неактивной кнопки она не всплывает -->
+            <span class="btn-wrap" id="export-wrap"><button class="btn btn-ghost wide" id="btn-export">
+              <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg>
+              Сохранить
+            </button></span>
+            <button class="icon-btn" id="btn-frame" title="Сохранить кадр (S)">
+              <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+            </button>
           </div>
-          <div class="hint" id="quality-hint"></div>
         </div>
-
-        <div class="field" id="sound-export-field">
-          <label id="sound-export-label">Звук в файле</label>
-          <div class="seg full" id="sound-export-mode" role="group" aria-labelledby="sound-export-label">
-            <button class="seg-btn" data-mode="separate">Раздельно</button>
-            <button class="seg-btn" data-mode="mix">В одну дорожку</button>
-          </div>
-          <div class="hint" id="sound-export-result" aria-live="polite"></div>
-        </div>
-        <div class="spacer"></div>
-
-        <div class="estimate">
-          <div><span class="muted">Длина</span><b id="est-len">0:00</b></div>
-          <div><span class="muted">≈ Размер</span><b id="est-size">0 МБ</b></div>
-        </div>
-
-        <div class="hint export-why" id="export-why" hidden>Выделите кусок на таймлайне</div>
-
-        <button class="btn btn-accent wide" id="btn-export">
-          <svg viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></svg>
-          Сохранить отрезок
-        </button>
-        <button class="btn btn-ghost wide" id="btn-frame">
-          <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-          Сохранить кадр
-        </button>
-        <button class="btn btn-ghost wide" id="btn-one" title="Сохранить весь клип рядом с оригиналом с выбранным звуком для отправки" hidden>
-          <svg viewBox="0 0 24 24"><path d="M4 12h3l2-5 3 10 3-8 2 3h3"/></svg>
-          Копия всего клипа для отправки
-        </button>
       </aside>
     </div>
   </div>
@@ -380,16 +369,16 @@
 
         <section class="tab active" data-tab="record">
           <h2>Запись</h2>
-          <div class="opt">
-            <div><b>Записывать буфер</b><small>Последние минуты экрана держатся в памяти</small></div>
+          <div class="opt" title="Последние минуты экрана держатся в памяти">
+            <div><b>Записывать буфер</b></div>
             <label class="switch"><input type="checkbox" id="set-recording"><span></span></label>
           </div>
           <div class="opt">
-            <div><b>Длина буфера</b><small id="buf-mem">Займёт в памяти ≈ 750 МБ</small></div>
+            <div><b>Длина буфера</b><small id="buf-mem"></small></div>
             <div class="range-wrap"><input type="range" min="1" max="40" step="1" id="set-buffer"><span class="mono" id="set-buffer-val">5 мин</span></div>
           </div>
-          <div class="opt">
-            <div><b>Монитор</b><small>Монитор, на котором игра</small></div>
+          <div class="opt" title="Монитор, на котором идёт игра. При изменении буфер очистится">
+            <div><b>Монитор</b></div>
             <select id="set-monitor"></select>
           </div>
           <div class="opt">
@@ -400,19 +389,19 @@
             <div><b>Курсор в записи</b></div>
             <label class="switch"><input type="checkbox" id="set-rec-cursor"><span></span></label>
           </div>
-          <div class="opt">
-            <div><b>Значок записи</b><small>Кружок в углу, в видео не попадает</small></div>
+          <div class="opt" title="Кружок в углу экрана. В видео не попадает">
+            <div><b>Значок записи</b></div>
             <label class="switch"><input type="checkbox" id="set-rec-indicator"><span></span></label>
           </div>
         </section>
 
         <section class="tab" data-tab="video">
           <h2>Видео</h2>
-          <div class="opt">
-            <div><b>Кодировщик</b><small>Аппаратный: на FPS в игре почти не влияет</small></div>
+          <div class="opt" title="На частоту кадров в игре почти не влияет">
+            <div><b>Кодировщик</b></div>
             <span class="mono muted" id="set-encoder">—</span>
           </div>
-          <div class="opt">
+          <div class="opt" title="При изменении буфер очистится">
             <div><b>Разрешение</b></div>
             <select id="set-height">
               <option value="">Как на экране</option>
@@ -421,19 +410,18 @@
               <option value="720">720p</option>
             </select>
           </div>
-          <div class="opt">
+          <div class="opt" title="При изменении буфер очистится">
             <div><b>Частота кадров</b></div>
             <div class="seg" id="set-fps"><button class="seg-btn" data-v="30">30</button><button class="seg-btn" data-v="60">60</button><button class="seg-btn" data-v="120">120</button></div>
           </div>
-          <div class="opt">
+          <div class="opt" title="При изменении буфер очистится">
             <div><b>Качество записи</b><small id="set-bitrate">≈ 8 Мбит/с</small></div>
             <div class="seg" id="set-quality"><button class="seg-btn" data-v="low">Экономное</button><button class="seg-btn" data-v="medium">Среднее</button><button class="seg-btn" data-v="high">Высокое</button><button class="seg-btn" data-v="custom">Своё</button></div>
           </div>
-          <div class="opt" id="custom-bitrate-row" hidden>
-            <div><b>Битрейт</b><small>Выше — чётче, но файл больше</small></div>
+          <div class="opt" id="custom-bitrate-row" hidden title="Выше — чётче, но файл больше. При изменении буфер очистится">
+            <div><b>Битрейт</b></div>
             <div class="range-wrap"><input type="range" min="2" max="60" step="1" id="set-custom-bitrate"><span class="mono" id="set-custom-bitrate-val">12 Мбит/с</span></div>
           </div>
-          <p class="muted small-note">При изменении буфер очистится</p>
         </section>
 
         <section class="tab" data-tab="audio">
@@ -442,37 +430,36 @@
             <div><b>Режим</b><small id="audio-mode-hint"></small></div>
             <div class="seg" id="set-audio-mode"><button class="seg-btn" data-v="simple">Обычный</button><button class="seg-btn" data-v="advanced">Расширенный</button></div>
           </div>
-          <div class="opt">
-            <div><b>Звук системы</b><small>Игра, Discord, музыка</small></div>
+          <div class="opt" title="Игра, Discord, музыка">
+            <div><b>Звук системы</b></div>
             <label class="switch"><input type="checkbox" id="set-system-audio"><span></span></label>
           </div>
-          <div class="opt">
-            <div><b>Микрофон</b><small>Отдельной дорожкой</small></div>
+          <div class="opt" title="Пишется отдельной дорожкой">
+            <div><b>Микрофон</b></div>
             <label class="switch"><input type="checkbox" id="set-mic"><span></span></label>
           </div>
           <div class="opt mic-row">
             <div><b>Какой микрофон</b></div>
             <select id="set-mic-device"><option value="">Как в Windows</option></select>
           </div>
-          <div class="opt mic-row">
-            <div><b>Уровень</b><small id="mic-hint"></small></div>
+          <div class="opt mic-row" title="Нижняя полоска — то, что попадёт в запись. В паузах фон убирает шумоподавление">
+            <div><b>Уровень</b><small id="mic-hint" hidden></small></div>
             <div class="meters">
               <div class="meter-line"><span>Микрофон</span><div class="meter"><div class="meter-fill" id="mic-meter"></div></div></div>
               <div class="meter-line"><span>В записи</span><div class="meter"><div class="meter-fill rec" id="mic-meter-rec"></div></div></div>
             </div>
           </div>
-          <div class="opt mic-row">
-            <div><b>Автоусиление голоса</b><small>Выравнивает тихий и громкий голос</small></div>
+          <div class="opt mic-row" title="Выравнивает тихий и громкий голос">
+            <div><b>Автоусиление голоса</b></div>
             <label class="switch"><input type="checkbox" id="set-mic-agc"><span></span></label>
           </div>
-          <div class="opt mic-row">
-            <div><b>Усиление микрофона</b><small>Если вас тихо слышно в клипах</small></div>
+          <div class="opt mic-row" title="Если вас тихо слышно в клипах">
+            <div><b>Усиление микрофона</b></div>
             <div class="range-wrap"><input type="range" min="25" max="800" step="25" id="set-mic-gain"><span class="mono" id="set-mic-gain-val">×1</span></div>
           </div>
 
           <div id="apps-section" hidden>
-            <h3>Дорожки приложений</h3>
-            <p class="muted small-note">Каждое приложение — своя дорожка</p>
+            <h3 title="Каждое приложение — своя дорожка">Дорожки приложений</h3>
             <div class="app-list" id="app-list"></div>
             <div class="add-app">
               <select id="add-app-select"></select>
@@ -485,11 +472,17 @@
 
         <section class="tab" data-tab="hotkeys">
           <h2>Горячие клавиши</h2>
-          <div class="opt"><div><b>Открыть оверлей</b></div><button class="keybind" data-key="hotkeyOverlay"></button></div>
-          <div class="opt"><div><b>Сохранить повтор</b></div><button class="keybind" data-key="hotkeySave"></button></div>
-          <div class="opt"><div><b>Скриншот экрана</b></div><button class="keybind" data-key="hotkeyScreenshot"></button></div>
-          <div class="opt"><div><b>Начать / остановить запись</b><small>Запись без ограничения длины</small></div><button class="keybind" data-key="hotkeyRecord"></button></div>
-          <p class="muted small-note">Нажмите на клавишу, затем нужное сочетание. Esc — отмена.</p>
+          <div class="opt"><div><b>Открыть оверлей</b></div><button class="keybind" title="Нажмите и задайте сочетание. Esc — отмена" data-key="hotkeyOverlay"></button></div>
+          <div class="opt"><div><b>Сохранить повтор</b></div><button class="keybind" title="Нажмите и задайте сочетание. Esc — отмена" data-key="hotkeySave"></button></div>
+          <div class="opt" id="row-save-short" hidden>
+            <div><b>Сохранить последние 30 с</b></div>
+            <div class="row-btns">
+              <button class="icon-btn sm" id="save-short-off" title="Выключить" aria-label="Выключить клавишу"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+              <button class="keybind" title="Нажмите и задайте сочетание. Esc — отмена" data-key="hotkeySaveShort"></button>
+            </div>
+          </div>
+          <div class="opt"><div><b>Скриншот экрана</b></div><button class="keybind" title="Нажмите и задайте сочетание. Esc — отмена" data-key="hotkeyScreenshot"></button></div>
+          <div class="opt" title="Запись без ограничения длины"><div><b>Начать / остановить запись</b></div><button class="keybind" title="Нажмите и задайте сочетание. Esc — отмена" data-key="hotkeyRecord"></button></div>
           <h3>В редакторе</h3>
           <dl class="keys-ref">
             <dt>Пауза</dt><dd>Пробел</dd>
@@ -498,7 +491,9 @@
             <dt>На кадр назад / вперёд</dt><dd>, .</dd>
             <dt>Предыдущий / следующий клип</dt><dd>↑ ↓</dd>
             <dt>Сохранить кадр</dt><dd>S</dd>
+            <dt>Копировать отрезок</dt><dd>Ctrl + C</dd>
             <dt>Сохранить отрезок</dt><dd>Ctrl + S</dd>
+            <dt>Отменить / вернуть правку</dt><dd>Ctrl + Z / Ctrl + Y</dd>
             <dt>Звук вкл / выкл</dt><dd>M</dd>
             <dt>Во весь экран</dt><dd>F</dd>
             <dt>В корзину</dt><dd>Delete</dd>
@@ -506,9 +501,8 @@
             <dt>Выбрать несколько клипов</dt><dd>Ctrl / Shift + щелчок, Ctrl + A</dd>
             <dt>Закрыть оверлей</dt><dd>Esc</dd>
           </dl>
-          <h3>Монтаж</h3>
+          <h3 class="h-row">Монтаж <button class="link-btn" id="montage-keys-reset">Вернуть как было</button></h3>
           <div id="montage-keys"></div>
-          <p class="muted small-note">Работают, только когда открыт плеер. Отменить — Ctrl + Z, вернуть — Ctrl + Y. <button class="link-btn" id="montage-keys-reset">Вернуть как было</button></p>
         </section>
 
         <section class="tab" data-tab="storage">
@@ -517,21 +511,21 @@
             <div><b>Сохранять в</b><small class="mono path" id="set-outdir"></small></div>
             <div class="row-btns"><button class="btn btn-ghost" id="set-outdir-open">Открыть</button><button class="btn btn-ghost" id="set-outdir-pick">Изменить</button></div>
           </div>
-          <div class="opt">
-            <div><b>Быстрое сохранение повтора</b><small>Сначала сохранить повтор во временную папку, затем перенести в папку клипов.</small></div>
+          <div class="opt" title="Повтор сначала сохраняется во временную папку, затем переносится в папку клипов">
+            <div><b>Быстрое сохранение повтора</b></div>
             <label class="switch"><input type="checkbox" id="set-fast-replay" aria-label="Быстрое сохранение повтора"><span></span></label>
           </div>
           <div class="opt">
             <div><b>Временная папка повторов</b><small class="mono path" id="set-replay-stage"></small></div>
             <div class="row-btns"><button class="btn btn-ghost" id="set-replay-stage-open">Открыть</button><button class="btn btn-ghost" id="set-replay-stage-pick" aria-label="Изменить временную папку повторов">Изменить</button></div>
           </div>
-          <div class="opt">
-            <div><b>Папка для каждой игры</b><small>Клипы\Battlefield 6\…</small></div>
+          <div class="opt" title="Клипы\Battlefield 6\…">
+            <div><b>Папка для каждой игры</b></div>
             <label class="switch"><input type="checkbox" id="set-game-folders"><span></span></label>
           </div>
           <h3>Автоочистка</h3>
-          <div class="opt">
-            <div><b>Убирать старые клипы</b><small>Старые клипы уходят в корзину, избранное не трогается</small></div>
+          <div class="opt" title="Старые клипы уходят в корзину, избранное не трогается">
+            <div><b>Убирать старые клипы</b></div>
             <label class="switch"><input type="checkbox" id="set-auto-clean"><span></span></label>
           </div>
           <div class="opt clean-row">
@@ -558,15 +552,15 @@
             </select>
           </div>
           <h3>Скриншоты</h3>
-          <div class="opt">
-            <div><b>Копировать скриншот в буфер</b><small>Сразу вставляется Ctrl+V</small></div>
+          <div class="opt" title="Сразу вставляется Ctrl+V">
+            <div><b>Копировать скриншот в буфер</b></div>
             <label class="switch"><input type="checkbox" id="set-shot-clipboard"><span></span></label>
           </div>
           <div class="opt">
-            <div><b>Формат скриншотов</b><small id="shot-format-hint"></small></div>
+            <div><b>Формат скриншотов</b></div>
             <div class="seg" id="set-shot-format">
-              <button class="seg-btn" data-v="jpg">JPEG</button>
-              <button class="seg-btn" data-v="png">PNG</button>
+              <button class="seg-btn" data-v="jpg" title="Легче в 5–10 раз: около 0,5–1 МБ">JPEG</button>
+              <button class="seg-btn" data-v="png" title="Без потерь: около 4–6 МБ на снимок 1440p">PNG</button>
             </div>
           </div>
         </section>
@@ -580,25 +574,25 @@
               <option value="last30">С последних 30 с</option>
             </select>
           </div>
-          <div class="opt">
-            <div><b>Спрашивать перед удалением</b><small>Можно вернуть из корзины Windows</small></div>
+          <div class="opt" title="Удалённое можно вернуть из корзины Windows">
+            <div><b>Спрашивать перед удалением</b></div>
             <label class="switch"><input type="checkbox" id="set-confirm-delete"><span></span></label>
           </div>
-          <div class="opt">
-            <div><b>Звук при сохранении</b><small>Щелчок при сохранении и записи</small></div>
+          <div class="opt" title="Щелчок при сохранении и записи">
+            <div><b>Звук при сохранении</b></div>
             <label class="switch"><input type="checkbox" id="set-save-sound"><span></span></label>
           </div>
           <h3>Запуск и выход</h3>
-          <div class="opt">
-            <div><b>Запускать вместе с Windows</b><small>Свёрнутой в трей, запись начнётся сама</small></div>
+          <div class="opt" title="Свёрнутой в трей, запись начнётся сама">
+            <div><b>Запускать вместе с Windows</b></div>
             <label class="switch"><input type="checkbox" id="set-autostart"><span></span></label>
           </div>
-          <div class="opt">
-            <div><b>Крестик сворачивает в трей</b><small>Запись продолжится в фоне</small></div>
+          <div class="opt" title="Запись продолжится в фоне">
+            <div><b>Крестик сворачивает в трей</b></div>
             <label class="switch"><input type="checkbox" id="set-close-to-tray"><span></span></label>
           </div>
-          <div class="opt">
-            <div><b>Выйти из Clipback</b><small>Запись остановится</small></div>
+          <div class="opt" title="Запись остановится">
+            <div><b>Выйти из Clipback</b></div>
             <button class="btn btn-ghost" id="btn-quit">Выйти</button>
           </div>
           <h3>Обновления</h3>
@@ -612,13 +606,13 @@
           </div>
           <div class="progress" id="upd-progress" hidden><div class="progress-fill"></div></div>
           <div class="notes upd-notes" id="upd-notes" hidden></div>
-          <div class="opt">
-            <div><b>Проверять при запуске</b><small>Без вашего согласия ничего не скачивается</small></div>
+          <div class="opt" title="Без вашего согласия ничего не скачивается">
+            <div><b>Проверять при запуске</b></div>
             <label class="switch"><input type="checkbox" id="set-check-updates"><span></span></label>
           </div>
           <h3>Поддержка</h3>
-          <div class="opt">
-            <div><b>Отчёт для разработчика</b><small>Один файл с журналом и сведениями о компьютере. Личные пути убраны, в интернет ничего не уходит</small></div>
+          <div class="opt" title="Один файл с журналом и сведениями о компьютере. Личные пути убраны, в интернет ничего не уходит">
+            <div><b>Отчёт для разработчика</b></div>
             <button class="btn btn-ghost" id="btn-report">Сохранить отчёт</button>
           </div>
           <p class="muted small-note" id="about">Clipback · открытый код · GPL-3.0 · <span id="about-kind"></span></p>
@@ -630,6 +624,8 @@
   <script src="api.js"></script>
   <textarea class="ed-text" id="ed-text" rows="1" spellcheck="false" hidden></textarea>
   <script src="montage.js"></script>
+  <script src="edits.js"></script>
+  <script src="thumbstore.js"></script>
   <script src="work.js"></script>
   <script src="trackaudio.js"></script>
   <script src="app.js"></script>

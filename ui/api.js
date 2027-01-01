@@ -76,8 +76,8 @@
     bufferMinutes: 5, fps: 60, quality: "medium", maxHeight: null, monitor: 0,
     fastReplay: false, replayStageDir: "C:\\Users\\you\\AppData\\Local\\io.github.clipback\\replay-stage",
     outDir: "C:\\Users\\you\\Videos\\Clipback",
-    hotkeyOverlay: "Alt+Z", hotkeySave: "Alt+F10", hotkeyScreenshot: "Alt+F1", hotkeyRecord: "Alt+F9",
-    systemAudio: true, mic: true, micDevice: null, micGain: 1, audioMode: "advanced", customBitrate: 12,
+    hotkeyOverlay: "Alt+Z", hotkeySave: "Alt+F10", hotkeySaveShort: "Alt+F8", hotkeyScreenshot: "Alt+F1", hotkeyRecord: "Alt+F9",
+    systemAudio: true, mic: true, micDevice: null, micName: null, micGain: 1, audioMode: "advanced", customBitrate: 12,
     appTracks: [{ name: "Discord", exe: "Discord.exe", enabled: true }],
     recordOnStart: true, closeToTray: true, gameFolders: true, clipStart: "start", autostart: false, checkUpdates: true, screenshotFormat: "jpg", saveSound: true, recordIndicator: true, recordCursor: true, micAgc: true, confirmDelete: true, screenshotClipboard: true, autoClean: false, cleanMaxGb: 50, cleanMaxDays: 0,
   };
@@ -93,8 +93,15 @@
       ? "Диск G: не найден — клипы некуда сохранять (G:\\MEDIA+\\клипы ClipBack). Подключите диск или выберите другую папку. Буфер записи продолжает работать."
       : null,
     diskFree: location.search.includes("lowdisk") ? 1.2e9 : 412e9,
+    peakRatio: 1.5,
     memTotal: location.search.includes("lowmem") ? 8 * 2 ** 30 : 32 * 2 ** 30,
   };
+  // ?micsub — выбранного микрофона нет, пишется другой; ?micgone — не пишется никакой
+  const micCase = /[?&]mic(sub|gone)/.exec(location.search);
+  if (micCase) {
+    Object.assign(settings, { micDevice: "mic-9", micName: "Микрофон (fifine Microphone)" });
+    setTimeout(() => emit("mic-state", micCase[1] === "sub" ? { state: "substitute", name: "Микрофон (USB Audio)" } : { state: "missing", name: null }), 1200);
+  }
   if (location.search.includes("nodrive")) settings.outDir = "G:\\MEDIA+\\клипы ClipBack";
   if (location.search.includes("lowmem")) settings.bufferMinutes = 20;
   const started = Date.now();
@@ -195,6 +202,8 @@
     open_releases_page: () => { window.open("https://github.com/marakaybo/clipback/releases/latest", "_blank"); },
     save_report: () => new Promise((r) => setTimeout(() => r("C:\Users\Player\Desktop\clipback-report-2026-10-18_12-00-00.zip"), 500)),
     reveal_report: () => {},
+    // ?newver — обновление нашлось, пока окна не было
+    pending_update: () => (location.search.includes("newver") ? { version: "0.4.0", notes: "- Перетаскивание клипа в Discord", portable: true } : null),
     install_update: () => new Promise((r) => {
       let done = 0;
       const t = setInterval(() => {
@@ -259,6 +268,15 @@
     // копия с одной дорожкой: в буфер обмена, для перетаскивания и рядом с оригиналом
     copy_clip: async ({ path }) => {
       if (find(path).audioTracks > 1) await fakeWork(10, 60);
+    },
+    // то же для выделенного: куски одним файлом
+    copy_trim: async ({ path, quality }) => {
+      await fakeWork(quality && quality !== "original" ? 40 : 10, 60);
+      return `${path}#share`;
+    },
+    share_trim: async ({ path, quality }) => {
+      await fakeWork(quality && quality !== "original" ? 40 : 10, 60);
+      return `${path}#share`;
     },
     share_copy: async ({ path }) => {
       await fakeWork(10, 60);

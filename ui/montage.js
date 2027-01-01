@@ -4,6 +4,7 @@
 
 (function () {
   const EPS = 1e-6;
+  const MIN_TOTAL = 0.1; // короче монтаж не сохранить, с
 
   // ---------- список кусков (чистые функции, проверяются в tests/montage.test.js) ----------
   const Cuts = {
@@ -56,6 +57,11 @@
       }
       return removed > EPS && removed + EPS >= min ? kept : p;
     },
+    /// Убрать всё от a до b — «Начало здесь», «Конец здесь». Если почти ничего не останется, — как было.
+    trim(p, a, b, min) {
+      const next = Cuts.removeRange(p, a, b, min);
+      return Cuts.total(next) < MIN_TOTAL ? p : next;
+    },
     // Один разрез без вырезки не прерывает исходный фрагмент при экспорте.
     exportRanges(p) {
       const ranges = [];
@@ -98,6 +104,7 @@
   };
 
   /// История правок. Плеер хранит список кусков или границы обычного отрезка.
+  const KEEP = 50;
   function History() {
     return {
       cur: null,
@@ -122,16 +129,26 @@
         this.cur = this.redo.pop();
         return true;
       },
+      /// Снимок для возврата к клипу. Списки кусков не меняются на месте — копируем только ссылки.
+      dump() {
+        return { cur: this.cur, undo: this.undo.slice(-KEEP), redo: this.redo.slice(-KEEP) };
+      },
+      load(d) {
+        this.cur = d.cur;
+        this.undo = d.undo.slice();
+        this.redo = d.redo.slice();
+        return this;
+      },
     };
   }
 
   // ---------- клавиши ----------
   const ACTIONS = [
-    { id: "cut", name: "Разрезать", sub: "в позиции курсора", keys: ["KeyV"] },
-    { id: "left", name: "Убрать слева", sub: "от начала куска до курсора", keys: ["KeyQ"] },
-    { id: "right", name: "Убрать справа", sub: "от курсора до конца куска", keys: ["KeyE"] },
-    { id: "select", name: "Выбор кусков", sub: "щелчок по куску выделяет его", keys: ["KeyA"] },
-    { id: "remove", name: "Убрать выделенный кусок", sub: "остальные смыкаются", keys: ["Delete", "Backspace"] },
+    { id: "cut", name: "Разрезать", tip: "В позиции курсора", keys: ["KeyV"] },
+    { id: "left", name: "Убрать слева", tip: "От начала куска до курсора", keys: ["KeyQ"] },
+    { id: "right", name: "Убрать справа", tip: "От курсора до конца куска", keys: ["KeyE"] },
+    { id: "select", name: "Выбор кусков", tip: "Щелчок по куску выделяет его", keys: ["KeyA"] },
+    { id: "remove", name: "Убрать выделенный кусок", tip: "Остальные смыкаются", keys: ["Delete", "Backspace"] },
   ];
   // клавиши плеера, которые занимать нельзя
   const RESERVED = ["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Comma", "Period", "Escape", "Home", "End", "KeyI", "KeyO", "KeyM", "KeyF", "KeyS", "F2", "Tab", "Enter"];
@@ -176,12 +193,12 @@
     const tools = document.createElement("div");
     tools.className = "mt-tools";
     tools.innerHTML = `
-      <button type="button" class="chip mt-range">Убрать фрагмент…</button>
+      <span class="btn-wrap"><button type="button" class="chip mt-range">Убрать фрагмент…</button></span>
       <button type="button" class="chip mt-cancel" hidden>Отмена</button>
-      <button type="button" class="chip mt-undo" title="Ctrl+Z" disabled>Отменить правку</button>
-      <button type="button" class="chip mt-redo" title="Ctrl+Y" hidden>Повторить</button>
-      <details class="mt-keys"><summary>Клавиши</summary><div class="mt-hint"></div></details>
-      <span class="mt-prompt"></span>`;
+      <span class="mt-prompt mono"></span>
+      <button type="button" class="icon-btn sm mt-undo" title="Отменить правку (Ctrl+Z)" aria-label="Отменить правку" disabled><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+      <button type="button" class="icon-btn sm mt-redo" title="Вернуть правку (Ctrl+Y)" aria-label="Вернуть правку" hidden><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+      <details class="mt-keys"><summary>Клавиши</summary><div class="mt-hint"></div></details>`;
     tl.after(tools);
     const rangeBtn = tools.querySelector(".mt-range");
     const cancelBtn = tools.querySelector(".mt-cancel");
@@ -189,11 +206,13 @@
     const redoBtn = tools.querySelector(".mt-redo");
     const prompt = tools.querySelector(".mt-prompt");
     const hint = tools.querySelector(".mt-hint");
+    const keysBox = tools.querySelector(".mt-keys");
+    addEventListener("pointerdown", (e) => !keysBox.contains(e.target) && (keysBox.open = false), true);
     const preview = document.createElement("section");
     preview.className = "mt-preview field";
     preview.hidden = true;
-    preview.innerHTML = `<b>В один файл</b><div class="mt-count" role="status"></div>
-      <div class="mt-source">Время в исходном клипе</div><ol aria-label="Время в исходном клипе"></ol>`;
+    preview.innerHTML = `<div class="mt-count" role="status"></div>
+      <ol title="Время в исходном клипе" aria-label="Время в исходном клипе"></ol>`;
     $("#export .panel-head").after(preview);
 
     const start = () => pieces() || [{ s: S.inT, e: S.outT }];
@@ -246,6 +265,14 @@
       if (next !== p) apply(next);
     }
 
+    function trim(a, b) {
+      if (S.busy || M.anchor !== null) return;
+      const p = pieces();
+      const next = Cuts.trim(p, a, b, minLen());
+      if (next !== p) apply(next);
+      else if (Cuts.total(Cuts.removeRange(p, a, b, minLen())) < MIN_TOTAL) h.toast("Так ничего не останется", "", "info");
+    }
+
     function undo() {
       if (!isVideo() || S.busy || M.anchor !== null) return;
       if (M.hist.back()) (M.sel = -1), changed();
@@ -292,7 +319,7 @@
         render();
       } else if (act.id === "remove") {
         if (M.sel >= 0 && active()) apply(Cuts.remove(pieces(), M.sel));
-        else if (active()) h.toast("Сначала выберите кусок", `${keyLabel(keys.select[0])} и щелчок по куску на таймлайне`);
+        else if (active()) h.toast("Сначала выберите кусок", `${keyLabel(keys.select[0])} и щелчок по куску`);
         else return e.code === "Backspace"; // Delete без монтажа — как раньше, клип в корзину
       } else edit(act.id);
       return true;
@@ -349,9 +376,6 @@
       if (on !== M.wasOn) {
         M.wasOn = on;
         $("#export .panel-head span").textContent = on ? "Монтаж" : "Отрезок";
-        const btn = $("#btn-export");
-        const label = [...btn.childNodes].reverse().find((n) => n.nodeType === 3 && n.textContent.trim());
-        if (label) label.textContent = on ? " Сохранить монтаж " : " Сохранить отрезок ";
         h.renderQuality();
         h.updateExport();
       }
@@ -377,9 +401,8 @@
       const total = Cuts.total(p);
       let summary = `${ranges.length} ${plural(ranges.length)} · ${h.fmt(total, 2)}`;
       if (!ranges.length) summary += " · Всё убрано. Отмените правку.";
-      else if (total < 0.1) summary += " · Для сохранения нужно хотя бы 0,1 с.";
+      else if (total < MIN_TOTAL) summary += " · Для сохранения нужно хотя бы 0,1 с.";
       preview.querySelector(".mt-count").textContent = summary;
-      preview.querySelector(".mt-source").hidden = !ranges.length;
       preview.querySelector("ol").replaceChildren(...ranges.map(({ s, e }) => {
         const li = document.createElement("li");
         li.textContent = bounds(s, e);
@@ -433,10 +456,11 @@
         const p = start();
         const canRemove = Cuts.removeRange(p, s, e, minLen()) !== p;
         rangeBtn.disabled = S.busy || !canRemove;
-        prompt.textContent = canRemove ? `Вырезать ${bounds(s, e)}` : "Укажите другой край вырезки на шкале.";
+        prompt.textContent = bounds(s, e);
+        rangeBtn.parentElement.title = canRemove ? "" : "Передвиньте курсор на другой край фрагмента";
       } else {
-        prompt.textContent = M.selecting ? "Щёлкните по куску на шкале." : "Поставьте курсор на начало ненужного фрагмента.";
-        if (active() && !pieces().length) prompt.textContent = "Отмените правку, чтобы вернуть фрагменты.";
+        prompt.textContent = "";
+        rangeBtn.parentElement.title = "Вырезать от этого места: курсор — на начало лишнего фрагмента";
       }
     }
 
@@ -465,13 +489,19 @@
       M.sel = -1;
       M.selecting = false;
     }
+    const dump = () => ({ ...M.hist.dump(), anchor: M.anchor });
+    function load(d) {
+      reset();
+      M.hist.load(d);
+      M.anchor = d.anchor ?? null;
+    }
 
     // ---------- сохранение ----------
     async function save() {
       const c = S.clip;
       if (!isVideo() || S.busy || !active() || M.anchor !== null) return;
       const p = pieces();
-      if (!p.length || Cuts.total(p) < 0.1) return h.toast("Нечего сохранять", "Все куски убраны — Ctrl+Z вернёт", "error");
+      if (!p.length || Cuts.total(p) < MIN_TOTAL) return h.toast("Нечего сохранять", "Ctrl+Z вернёт куски", "error");
       S.busy = true;
       h.updateExport();
       h.work.start(h.quality().startsWith("discord:") ? "Сжимаю монтаж под размер…" : "Сохраняю монтаж…");
@@ -485,7 +515,7 @@
           quality: h.quality(),
         });
         const sub = `${h.fmt(r.duration, 1)} · ${r.pieces} ${plural(r.pieces)} · ${h.mb(r.clip.size)}`;
-        if (!h.work.done(`Монтаж сохранён · ${sub}`, r.clip.path)) h.toast("Монтаж сохранён", sub, "scissors");
+        if (!h.work.done(sub, r.clip.path)) h.toast("Монтаж сохранён", sub, "scissors", { label: "Копировать", run: () => h.copyFile(r.clip.path) });
         S.busy = false;
         await h.loadClips(r.clip.path);
       } catch (e) {
@@ -493,8 +523,7 @@
         if (/отменено/.test(String(e))) h.toast("Сохранение отменено", "", "info");
         else h.toast("Не удалось сохранить монтаж", String(e), "error");
       } finally {
-        S.busy = false;
-        h.updateExport();
+        h.workDone();
       }
     }
 
@@ -504,7 +533,7 @@
     function fillKeys() {
       if (!box) return;
       box.innerHTML = ACTIONS.map(
-        (a) => `<div class="opt"><div><b>${a.name}</b><small>${a.sub}</small></div><button class="mt-key${capturing === a.id ? " listening" : ""}" data-act="${a.id}">${capturing === a.id ? "Нажмите клавишу…" : keys[a.id].map(keyLabel).join(" / ")}</button></div>`
+        (a) => `<div class="opt" title="${a.tip}"><div><b>${a.name}</b></div><button class="mt-key${capturing === a.id ? " listening" : ""}" data-act="${a.id}">${capturing === a.id ? "Нажмите клавишу…" : keys[a.id].map(keyLabel).join(" / ")}</button></div>`
       ).join("");
       box.querySelectorAll(".mt-key").forEach((b) => (b.onclick = () => {
         capturing = b.dataset.act;
@@ -553,6 +582,12 @@
     return {
       active: () => active() && isVideo(),
       total: () => (active() ? Cuts.total(pieces()) : 0),
+      marking: () => M.anchor !== null,
+      first: () => pieces()[0].s,
+      trimBefore: (t) => trim(0, t),
+      trimAfter: (t) => trim(t, S.clip.duration),
+      /// Что уйдёт в файл: [[начало, конец], …].
+      pairs: () => Cuts.toPairs(Cuts.exportRanges(pieces())),
       key,
       tick,
       beforePlay,
@@ -560,9 +595,12 @@
       // «Оригинал» у монтажа — не копия без потерь: видео перекодируется с битрейтом исходника
       qualityHint() {
         if (M.anchor !== null) $("#btn-export").disabled = true;
-        if (active() && isVideo() && S.exportQuality === "original") $("#quality-hint").textContent = "Как в оригинале, видео пересобирается видеокартой";
+        const original = document.querySelector('#export-quality [data-q="original"]');
+        if (original) original.title = active() ? "Качество как в клипе, видео пересобирается видеокартой" : "Без потерь, мгновенно";
       },
       reset,
+      dump,
+      load,
       save,
     };
   }

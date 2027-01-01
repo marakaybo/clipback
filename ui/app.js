@@ -2,7 +2,7 @@
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const MODE = document.documentElement.dataset.mode; // window | overlay | toast | browser
+const MODE = document.documentElement.dataset.mode; // window | overlay | browser
 
 // ---------- утилиты ----------
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -27,12 +27,13 @@ function mb(bytes) {
 // Буфер повтора живёт в памяти: оценка размера и предупреждение, если он займёт
 // больше четверти памяти компьютера (игре самой нужна память). Звук — 160 кбит/с на дорожку.
 const RAM_SHARE = 0.25;
-function bufferMem(mbps, minutes, tracks, total) {
-  const bytes = ((mbps * 1e6 + tracks * 160000) / 8) * minutes * 60;
+// Кодировщик в сложных сценах поднимается до peak × средний битрейт — считаем по верхней границе.
+function bufferMem(mbps, minutes, tracks, total, peak = 1.5) {
+  const bytes = ((mbps * peak * 1e6 + tracks * 160000) / 8) * minutes * 60;
   const warn = !!total && bytes > total * RAM_SHARE;
   const text = warn
-    ? `≈ ${mb(bytes)} памяти — много для этого ПК (${Math.round(total / 2 ** 30)} ГБ), игре может не хватить. Уменьшите длину или качество`
-    : `≈ ${mb(bytes)} памяти`;
+    ? `до ${mb(bytes)} памяти — много для этого ПК (${Math.round(total / 2 ** 30)} ГБ)`
+    : `до ${mb(bytes)} памяти`;
   return { bytes, warn, text };
 }
 
@@ -95,22 +96,7 @@ const ICONS = {
 };
 const svg = (name) => `<svg viewBox="0 0 24 24">${ICONS[name] || ICONS.info}</svg>`;
 
-// ---------- окно-уведомление ----------
-if (MODE === "toast") {
-  const el = $("#toast-solo");
-  api.on("toast", (p) => {
-    $("#toast-solo-title").textContent = p.title;
-    $("#toast-solo-sub").textContent = p.sub;
-    $("#toast-solo-icon").innerHTML = svg(p.icon);
-    el.classList.toggle("is-error", p.icon === "error");
-    el.classList.remove("show");
-    void el.offsetWidth; // перезапуск анимации
-    el.classList.add("show");
-    requestAnimationFrame(() => requestAnimationFrame(() => api.call("window_painted").catch(() => {})));
-  });
-} else {
-  main();
-}
+main();
 
 function main() {
   // ---------- состояние ----------
@@ -142,6 +128,40 @@ function main() {
     exportQuality: "original",
   };
 
+  // Спрятанное окно (оверлей, главное в трее или свёрнутое) ничего не читает и не декодирует:
+  // список перечитается и видео откроется, только когда окно покажут.
+  // __CLIPBACK_HIDDEN__ — программа запустилась сразу в трей.
+  let winHidden = MODE === "overlay" || !!window.__CLIPBACK_HIDDEN__;
+  let clipsDirty = false;
+  // видео отпущено, пока окно спрятано (см. parkMedia)
+  let parked = false;
+
+  // Незаконченные правки клипов (ui/edits.js) и место, где остановились. Главное окно
+  // в трее могут и вовсе закрыть — при следующем открытии всё возвращается.
+  const SESSION = "clipback.session";
+  let session = null;
+  try {
+    session = MODE === "overlay" ? null : JSON.parse(localStorageGet(SESSION));
+  } catch {} // запись испорчена — начинаем с чистого листа
+  const edits = Edits.create((session && session.edits) || []);
+  let opened = { inT: 0, outT: 0 }; // отрезок, с которым клип открылся
+  const editState = () => ({ inT: S.inT, outT: S.outT, t: S.t, trackOn: { ...S.trackOn }, trackVol: { ...S.trackVol }, montage: mt.dump() });
+  const editable = () => !!S.clip && S.clip.kind === "video" && !S.clip.broken;
+  const hasEdits = () => editable() && Edits.changed(opened, editState());
+  function keepEdits() {
+    if (!editable()) return;
+    if (hasEdits()) edits.put(S.clip, editState());
+    else edits.drop(S.clip.path);
+  }
+  function saveSession() {
+    if (MODE === "overlay") return;
+    keepEdits();
+    localStorageSet(SESSION, JSON.stringify({
+      at: Date.now(), path: S.clip && S.clip.path, t: S.t, filter: S.filter, game: S.game || null, favOnly: !!S.favOnly, edits: edits.dump(),
+    }));
+  }
+  addEventListener("pagehide", saveSession);
+
   // ---------- уведомления в окне ----------
   // action: { label, run, ms } — кнопка в уведомлении (например, «Вернуть»)
   function toast(title, sub = "", icon = "info", action = null) {
@@ -150,6 +170,7 @@ function main() {
     t.innerHTML = `<div class="ticon">${svg(icon)}</div><div class="toast-text"><b></b><small></small></div>`;
     t.querySelector("b").textContent = title;
     t.querySelector("small").textContent = sub;
+    t.title = sub; // длинная причина ошибки — целиком
     const close = () => {
       t.classList.add("out");
       setTimeout(() => t.remove(), 200);
@@ -166,7 +187,7 @@ function main() {
     }
     // одно уведомление за раз: новое заменяет старое
     $("#toasts").replaceChildren(t);
-    setTimeout(close, action ? action.ms || 9000 : icon === "error" ? 5000 : 2800);
+    setTimeout(close, action ? action.ms || 9000 : icon === "error" ? Math.max(5000, 70 * sub.length) : 2800);
   }
 
   async function call(cmd, args, errTitle) {
@@ -179,7 +200,7 @@ function main() {
   }
 
   // слой «идёт сохранение» поверх видео (ui/work.js): проценты приходят от ядра
-  const work = Work.create($("#work"), { api, reveal: (path) => call("reveal_clip", { path }, "Не удалось открыть папку").catch(() => {}) });
+  const work = Work.create($("#work"), { api, reveal: (path) => call("reveal_clip", { path }, "Не удалось открыть папку").catch(() => {}), copy: (path) => copyFile(path) });
   api.on("export-progress", (f) => work.progress(f));
 
   // ---------- подтверждение ----------
@@ -241,7 +262,7 @@ function main() {
   // tick: тик буфера раз в 2 с — открытые настройки не перестраиваем (списки закрывались, поля теряли фокус)
   function renderState(tick) {
     const st = S.state;
-    if (!st) return;
+    if (!st || (tick && winHidden)) return;
     const s = st.settings;
     $("#rec-switch").checked = st.recording || st.starting;
     $("#set-recording").checked = st.recording || st.starting;
@@ -255,7 +276,7 @@ function main() {
     $("#status").classList.toggle("off", !st.recording && !st.starting);
     $("#source-label").textContent = st.capture ? `${st.capture.width}×${st.capture.height} · ${st.capture.fps} к/с` : "";
     $("#btn-save-replay").disabled = !st.recording;
-    $("#btn-save-replay").title = `Сохранить последние ${fmt(s.bufferMinutes * 60, 0)} (${s.hotkeySave})`;
+    $("#btn-save-replay").title = `Сохранить последние ${fmt(s.bufferMinutes * 60, 0)} (${s.hotkeySave})` + (s.hotkeySaveShort ? `\nТолько последние 30 с — ${s.hotkeySaveShort}` : "");
     $("#btn-screenshot-live").title = `Скриншот экрана (${s.hotkeyScreenshot})`;
     renderRecord();
     $("#empty-hint").textContent = `Нажмите ${s.hotkeySave} в игре — сохранятся последние ${fmtMinutes(s.bufferMinutes)}. Открыть Clipback поверх игры — ${s.hotkeyOverlay}.`;
@@ -313,6 +334,12 @@ function main() {
       action.hidden = false;
       action.textContent = "Настройки";
       action.onclick = () => openSettings("storage");
+    } else if ((micTrouble() || {}).state === "missing") {
+      banner.hidden = false;
+      $("#banner-text").textContent = "Микрофон не отвечает — голос не попадает в клипы";
+      action.hidden = false;
+      action.textContent = "Выбрать";
+      action.onclick = () => openSettings("audio");
     } else if (st.hotkeyErrors && st.hotkeyErrors.length) {
       banner.hidden = false;
       $("#banner-text").textContent = `Клавиша не работает: ${st.hotkeyErrors.join("; ")}`;
@@ -383,13 +410,19 @@ function main() {
     renderClipList();
   };
 
+  /// Пометка клипа сменилась. Список, который читают прямо сейчас, её ещё не знает — пусть прочтут снова;
+  /// а если он уже успел прийти, клип в нём — другой объект.
+  function mark(c, patch) {
+    if (listing) listing.again = true;
+    for (const x of [c, S.clip, S.clips.find((y) => y.path === c.path)]) if (x && x.path === c.path) Object.assign(x, patch);
+  }
+
   async function toggleFavorite(c) {
     if (!c) return;
     const on = !c.favorite;
     try {
       await api.call("set_favorite", { path: c.path, on });
-      c.favorite = on;
-      if (S.clip && S.clip.path === c.path) S.clip.favorite = on;
+      mark(c, { favorite: on });
       renderClipList();
       renderFav();
     } catch (e) {
@@ -433,13 +466,15 @@ function main() {
     try {
       for (const c of cs) {
         await api.call("set_hidden", { path: c.path, on });
-        c.hidden = on;
-        if (S.clip && S.clip.path === c.path) S.clip.hidden = on;
+        mark(c, { hidden: on });
+        const cv = listThumbs.get(thumbKey(c));
+        if (on) savedThumbs.forbid(c);
+        else if (savedThumbs.allow(c) && cv) savedThumbs.put(c, cv);
       }
       if (on) S.unveiled = null;
       renderClipList();
       renderVeil();
-      if (on) toast(cs.length > 1 ? `Скрыто: ${cs.length}` : "Запись скрыта", "Превью размыто, открыть можно только с подтверждением", "check");
+      if (on) toast(cs.length > 1 ? `Скрыто: ${cs.length}` : "Запись скрыта", "", "check");
     } catch (e) {
       toast("Не получилось", String(e), "error");
     }
@@ -466,15 +501,77 @@ function main() {
     }
   });
 
-  async function loadClips(selectPath) {
-    const list = await call("list_clips", {}, "Не удалось прочитать папку клипов");
+  // Команда сама меняет файлы и сообщает об этом раньше, чем вернёт ответ. Список в этот миг
+  // не трогаем: открытого клипа в нём уже нет, и на экране мелькнул бы чужой.
+  let fileOps = 0;
+  async function fileOp(cmd, args) {
+    fileOps++;
+    try {
+      return await api.call(cmd, args);
+    } finally {
+      fileOps--;
+      // обычно команда сама просит список с нужным клипом; не попросила (ошибка) — обновим здесь
+      setTimeout(() => clipsDirty && !fileOps && !winHidden && loadClips().catch(() => {}));
+    }
+  }
+
+  // Список читается по одному разу. Попросили ещё раз, пока он читается, — прочитаем заново, а на
+  // экран попадёт только последний, с последним названным клипом. Ждут все одного и того же.
+  let listing = null;
+  function loadClips(selectPath) {
+    if (winHidden) {
+      clipsDirty = true;
+      if (selectPath) S.pendingSelect = selectPath;
+      return Promise.resolve();
+    }
+    clipsDirty = false;
+    if (listing) {
+      listing.again = true;
+      if (selectPath) listing.select = selectPath;
+      return listing.done;
+    }
+    const job = (listing = { again: false, select: selectPath });
+    job.done = (async () => {
+      try {
+        let list;
+        do {
+          job.again = false;
+          list = await call("list_clips", {}, "Не удалось прочитать папку клипов");
+        } while (job.again && !winHidden);
+        listing = null;
+        if (winHidden) return loadClips(job.select); // спрятали, пока читали, — отложим до показа
+        showClips(list, job.select);
+      } finally {
+        if (listing === job) listing = null;
+      }
+    })();
+    return job.done;
+  }
+
+  function showClips(list, selectPath) {
     S.clips = list;
+    const keys = new Set(list.map(thumbKey));
+    for (const k of listThumbs.keys()) if (!keys.has(k)) listThumbs.delete(k);
+    savedThumbs.sync(list);
     // список мог измениться (удалили, обрезали, сохранили) — перестраиваем его всегда;
     // готовые превью встают на место из памяти, без мигания
     renderClipList();
-    // новый повтор выделяем, только если пользователь сейчас ничего не смотрит и не режет
-    if (!selectPath && S.pendingSelect && !S.playing && !S.busy && list.some((c) => samePath(c.path, S.pendingSelect))) {
+    // новый повтор выделяем, только если пользователь сейчас ничего не смотрит и не режет;
+    // если окно было спрятано — выделяем всегда: правки прежнего клипа запомнены
+    const editing = S.pendingSeen && hasEdits();
+    if (!selectPath && S.pendingSelect && !S.playing && !S.busy && !editing && list.some((c) => samePath(c.path, S.pendingSelect))) {
       selectPath = S.pendingSelect;
+    }
+    // окно открыли заново: тот же клип на том же месте, если за это время не появилось новых
+    const back = session;
+    session = null;
+    if (back && !selectPath && !S.clip && list.every((c) => c.modified <= back.at)) {
+      const c = list.find((x) => samePath(x.path, back.path));
+      if (c) {
+        selectClip(c, true);
+        if (c.kind === "video" && !c.broken) seek(back.t);
+        return renderFooter();
+      }
     }
     if (list.some((c) => samePath(c.path, S.pendingSelect))) S.pendingSelect = null;
     const keep = selectPath || (S.clip && S.clip.path);
@@ -487,6 +584,7 @@ function main() {
       else {
         S.clip = next;
         markActiveClip();
+        unparkMedia();
       }
     } else {
       selectClip(next, true);
@@ -496,6 +594,7 @@ function main() {
 
   function renderFooter() {
     const n = S.clips.length;
+    $(".storage").hidden = !n;
     $("#storage-count").textContent = `${n} ${plural(n, ["файл", "файла", "файлов"])}`;
     $("#storage-used").textContent = mb(S.clips.reduce((s, c) => s + c.size, 0));
   }
@@ -515,6 +614,7 @@ function main() {
   // при перестройке списка они встают на место сразу, без мигания и повторной загрузки
   const listThumbs = new Map();
   const thumbKey = (c) => `${c.path}|${c.modified}`;
+  const savedThumbs = window.ThumbStore.create(thumbKey);
 
   /// Выбор клипа: только подсветка, список не перестраивается.
   function markActiveClip() {
@@ -542,7 +642,18 @@ function main() {
     if (!list.length) {
       const e = document.createElement("div");
       e.className = "list-empty";
-      e.textContent = S.clips.length ? "Здесь пусто — смените фильтр" : "Сохранённые клипы появятся здесь";
+      e.textContent = S.clips.length ? "Ничего не нашлось" : ""; // клипов нет совсем — об этом сказано посередине окна
+      if (S.clips.length) {
+        const all = document.createElement("button");
+        all.className = "btn btn-ghost";
+        all.textContent = "Показать все";
+        all.onclick = () => {
+          S.game = null;
+          S.favOnly = false;
+          $('#clip-filter [data-f="all"]').click();
+        };
+        e.append(all);
+      }
       box.append(e);
       return;
     }
@@ -657,7 +768,11 @@ function main() {
     const sel = S.clips.filter((c) => S.picked.has(c.path));
     $("#pick-bar").hidden = sel.length < 1;
     $("#pick-info").textContent = `Выбрано: ${sel.length} · ${mb(sel.reduce((a, c) => a + c.size, 0))}`;
-    $("#pick-hide").textContent = sel.length && sel.every((c) => c.hidden) ? "Показывать" : "Скрыть";
+    const veiled = sel.length > 0 && sel.every((c) => c.hidden);
+    const hide = $("#pick-hide");
+    hide.classList.toggle("on", veiled);
+    hide.title = veiled ? "Снять метку «скрытая»" : "Скрыть — превью будет размыто";
+    hide.setAttribute("aria-label", hide.title);
     $("#pick-one").hidden = !sel.some(multiTrack);
   }
   $("#pick-clear").onclick = pickClear;
@@ -705,55 +820,80 @@ function main() {
   });
   addEventListener("pointerup", () => ((dragOut.pending = null), (dragHeld = false), document.body.classList.remove("grabbing")));
 
-  /// В другие программы уходит копия с одной дорожкой: Discord и плееры играют только первую.
+  /// В другие программы уходит то же, что и по «Копировать»: выделенное и с одной дорожкой.
   async function dragClip(c, icon) {
     let path = c.path;
-    if (multiTrack(c) || (c === S.clip && c.kind === "video" && (audioKeep(c) || audioGains(c)))) {
-      if (S.busy) return toast("Подождите", "Идёт сохранение — перетащите клип, когда оно закончится", "info");
+    const pieces = selected(c);
+    if (pieces || multiTrack(c) || (isOpen(c) && (audioKeep(c) || audioGains(c)))) {
+      if (S.busy) return toast("Подождите", "Идёт сохранение", "info");
       S.busy = true;
-      work.start("Готовлю файл с одной дорожкой…");
+      updateExport();
+      work.start("Готовлю файл…");
       try {
-        path = await api.call("share_copy", { path: c.path, audioKeep: c === S.clip ? audioKeep(c) : null, audioGains: c === S.clip ? audioGains(c) : null });
+        path = (await share("share", c, pieces)).path;
       } catch (e) {
         if (!cancelled(e)) toast("Не получилось подготовить файл", String(e), "error");
         return;
       } finally {
         work.fail();
-        S.busy = false;
-        updateExport();
+        workDone();
       }
       // пока готовили, кнопку отпустили — второй раз копия уже готова, перетащится сразу
-      if (!dragHeld) return toast("Файл готов", "Перетащите клип ещё раз", "check");
+      if (!dragHeld) return toast("Файл готов", "Перетащите ещё раз", "check");
     }
     api.call("start_drag", { path, iconPngBase64: icon }).catch((err) => toast("Не получилось перетащить", String(err), "error"));
   }
 
-  function fillListThumb(el) {
+  const LIST_W = 176, LIST_H = 99;
+  const filling = new Set(); // превью уже готовится — второй раз не просим
+  async function fillListThumb(el) {
     const c = S.clips.find((x) => x.path === el.dataset.path);
-    const th = el.querySelector(".thumb");
-    if (!c || !th || th.querySelector("canvas, img")) return;
-    if (c.demo) {
-      const cv = document.createElement("canvas");
-      cv.width = 176; cv.height = 99;
-      api.drawDemo(cv.getContext("2d"), 176, 99, c.kind === "shot" ? 10 : Math.max(0, c.duration - 3), c, false);
-      listThumbs.set(thumbKey(c), cv);
-      th.prepend(cv);
-    } else if (c.kind === "shot") {
-      const img = new Image();
-      img.src = api.fileUrl(c.path);
-      img.loading = "lazy";
-      listThumbs.set(thumbKey(c), img);
-      th.prepend(img);
-    } else if (!c.broken) {
-      thumbs.get(c, Math.max(0, c.duration - 2), 176, 99, "list").then((cv) => {
+    if (!c || c.broken || el.querySelector(".thumb canvas")) return;
+    const key = thumbKey(c);
+    if (filling.has(key)) return;
+    filling.add(key);
+    try {
+      let cv = listThumbs.get(key) || (c.demo ? demoThumb(c) : await savedThumbs.get(c, LIST_W, LIST_H));
+      if (!cv) {
+        cv = await (c.kind === "shot" ? shotThumb(c) : thumbs.get(c, Math.max(0, c.duration - 2), LIST_W, LIST_H, "list"));
         if (!cv) return;
-        listThumbs.set(thumbKey(c), cv);
-        // список могли перестроить, пока кадр рисовался, — кладём в актуальную карточку
-        const now = [...$$("#clip-list .clip")].find((x) => x.dataset.path === c.path);
-        const box = now && now.querySelector(".thumb");
-        if (box && !box.querySelector("canvas, img")) box.prepend(cv);
-      });
+        savedThumbs.put(c, cv);
+      }
+      listThumbs.set(key, cv);
+      // список могли перестроить, пока кадр рисовался, — кладём в актуальную карточку
+      const now = $$("#clip-list .clip").find((x) => x.dataset.path === c.path);
+      const box = now && now.querySelector(".thumb");
+      if (box && !box.querySelector("canvas")) box.prepend(cv);
+    } finally {
+      filling.delete(key);
     }
+  }
+  function demoThumb(c) {
+    const cv = document.createElement("canvas");
+    cv.width = LIST_W; cv.height = LIST_H;
+    api.drawDemo(cv.getContext("2d"), LIST_W, LIST_H, c.kind === "shot" ? 10 : Math.max(0, c.duration - 3), c, false);
+    return cv;
+  }
+  /// Превью скриншота — маленькая копия: сам снимок в памяти занимает 15 МБ. Читаем их по одному.
+  let shotTurn = Promise.resolve();
+  function shotThumb(c) {
+    return (shotTurn = shotTurn.then(async () => {
+      if (winHidden) return null;
+      const im = new Image();
+      im.crossOrigin = "anonymous";
+      im.src = api.fileUrl(c.path);
+      try {
+        await im.decode();
+      } catch {
+        return null;
+      }
+      const cv = document.createElement("canvas");
+      cv.width = LIST_W; cv.height = LIST_H;
+      const k = Math.max(LIST_W / im.naturalWidth, LIST_H / im.naturalHeight);
+      const w = im.naturalWidth * k, h = im.naturalHeight * k;
+      cv.getContext("2d").drawImage(im, (LIST_W - w) / 2, (LIST_H - h) / 2, w, h);
+      return cv;
+    }));
   }
 
   $$("#clip-filter .seg-btn").forEach((b) =>
@@ -780,12 +920,21 @@ function main() {
     let currentUrl = "";
     let currentPath = "";
 
+    let abort = null; // обрывает ожидание кадра, когда окно прячут
     const once = (ev, ms) =>
       new Promise((res, rej) => {
-        const t = setTimeout(() => { v.removeEventListener(ev, ok); rej(new Error("timeout")); }, ms);
-        const ok = () => { clearTimeout(t); res(); };
+        const stop = (why) => { clearTimeout(t); v.removeEventListener(ev, ok); abort = null; rej(new Error(why)); };
+        const t = setTimeout(() => stop("timeout"), ms);
+        const ok = () => { clearTimeout(t); abort = null; res(); };
+        abort = () => stop("hidden");
         v.addEventListener(ev, ok, { once: true });
       });
+    const release = () => {
+      currentUrl = "";
+      currentPath = "";
+      v.removeAttribute("src");
+      v.load();
+    };
 
     async function pump() {
       if (busy) return;
@@ -809,6 +958,10 @@ function main() {
           const cv = document.createElement("canvas");
           cv.width = job.w; cv.height = job.h;
           cv.getContext("2d").drawImage(v, 0, 0, job.w, job.h);
+          if (job.group === "list") {
+            job.resolve(cv); // превью списка помнит сам список
+            continue;
+          }
           cache.set(job.key, cv);
           while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
           job.resolve(cloneCanvas(cv));
@@ -820,11 +973,7 @@ function main() {
       busy = false;
       // очередь пуста — отпускаем файл, иначе его нельзя переименовать, заменить или удалить
       releaseTimer = setTimeout(() => {
-        if (busy || queue.length) return;
-        currentUrl = "";
-        currentPath = "";
-        v.removeAttribute("src");
-        v.load();
+        if (!busy && !queue.length) release();
       }, 3000);
     }
 
@@ -852,12 +1001,14 @@ function main() {
       },
       forget(path) {
         for (const k of cache.keys()) if (k.startsWith(path + "|")) cache.delete(k);
-        if (currentPath === path) {
-          currentUrl = "";
-          currentPath = "";
-          v.removeAttribute("src");
-          v.load();
-        }
+        if (currentPath === path) release();
+      },
+      /// Окно спрятали: очередь бросаем, файл отпускаем сразу.
+      sleep() {
+        for (const job of queue.splice(0)) job.resolve(null);
+        clearTimeout(releaseTimer);
+        if (abort) abort();
+        release();
       },
     };
   })();
@@ -891,8 +1042,70 @@ function main() {
   function releaseMedia() {
     setPlaying(false);
     trackAudio.set(null);
+    video.removeAttribute("poster");
     video.removeAttribute("src");
     video.load();
+  }
+
+  // ---------- спрятанное окно ----------
+  /// Окно спрятали: плеер отпускает файл и видеопамять. Клип, место и правки остаются,
+  /// последний кадр — на месте видео, чтобы при возврате не мелькал чёрный экран.
+  function parkMedia() {
+    const c = S.clip;
+    if (parked || !c || S.busy || (window.ImageEditor && window.ImageEditor.isOpen())) return;
+    setPlaying(false);
+    parked = true;
+    let frame = "";
+    try {
+      if (c.kind === "video" && video.videoWidth && video.readyState >= 2) {
+        const cv = document.createElement("canvas");
+        const k = Math.min(1, 1280 / video.videoWidth);
+        cv.width = Math.round(video.videoWidth * k);
+        cv.height = Math.round(video.videoHeight * k);
+        cv.getContext("2d").drawImage(video, 0, 0, cv.width, cv.height);
+        frame = cv.toDataURL("image/jpeg", 0.85);
+      }
+    } catch {} // кадра нет — вернёмся без него
+    releaseMedia();
+    if (frame) video.poster = frame;
+    trackAudio.sleep();
+    image.removeAttribute("src");
+    thumbs.sleep();
+  }
+  /// Окно показали: тот же клип на том же месте.
+  function unparkMedia() {
+    if (!parked) return;
+    parked = false;
+    const c = S.clip;
+    if (!c || c.broken) return;
+    if (c.kind === "shot") {
+      if (!c.demo) image.src = api.fileUrl(c.path);
+      return;
+    }
+    openVideo(c);
+    playTracks();
+  }
+  /// Кадры, которые не успели нарисоваться до того, как окно спрятали.
+  function resumeThumbs() {
+    if (S.clip && (tlBuiltW !== tlW() || $$("#thumbs .tslot").some((s) => !s.firstChild))) buildTimeline();
+    for (const el of $$("#clip-list .clip")) if (!el.querySelector(".thumb canvas, .thumb img")) thumbObserver.observe(el);
+  }
+  function openVideo(c) {
+    if (c.demo) return;
+    const url = mediaUrl(c);
+    if (video.getAttribute("src") !== url) {
+      mediaRetries = 0;
+      video.src = url;
+    }
+    video.playbackRate = S.speed;
+    video.currentTime = S.t;
+  }
+  /// Долгое действие закончилось. Если окно за это время спрятали — теперь можно отпустить видео.
+  function workDone() {
+    S.busy = false;
+    updateExport();
+    mt.render(); // кнопки монтажа были выключены на время сохранения
+    if (winHidden) parkMedia();
   }
 
   /// Выбрали другой файл, пока открыт редактор скриншота, — выходим из редактора.
@@ -910,6 +1123,11 @@ function main() {
     const gone = fromReload && S.clip && !S.clips.some((x) => x.path === S.clip.path);
     if ((!c || !S.clip || c.path !== S.clip.path) && leaveEditor(() => selectClip(c, fromReload), gone)) return;
     const same = S.clip && c && S.clip.path === c.path && S.clip.modified === c.modified;
+    if (!same) {
+      keepEdits();
+      video.removeAttribute("poster");
+    }
+    parked = false;
     S.clip = c;
     // открытая скрытая запись снова прячется, как только выбрали другой клип
     if (!c || S.unveiled !== c.path) S.unveiled = null;
@@ -922,7 +1140,7 @@ function main() {
     if (!c) {
       releaseMedia();
       $("#clip-title").textContent = "";
-      $("#clip-meta").textContent = "";
+      $("#clip-meta").textContent = $("#clip-meta").title = "";
       return;
     }
 
@@ -930,10 +1148,13 @@ function main() {
     $("#clip-title").dataset.name = c.name;
     renderFav();
     const when = parseName(c.name).when ?? c.modified;
-    $("#clip-meta").textContent =
-      c.kind === "shot"
-        ? `${dayLabel(when)}, ${hhmm(when)} · ${c.width}×${c.height} · ${mb(c.size)}`
-        : `${dayLabel(when)}, ${hhmm(when)} · ${c.width}×${c.height} · ${Math.round(c.fps)} к/с · ${audioLabel(c)} · ${mb(c.size)}`;
+    const size = `${c.width}×${c.height}`, sound = visibleTracks(c).map((t) => t.name);
+    const meta = [`${dayLabel(when)}, ${hhmm(when)}`, mb(c.size)];
+    if (c.kind === "shot") meta.push(size);
+    else if (c.height) meta.push(`${c.height}p`, `${Math.round(c.fps)} к/с`);
+    if (c.kind !== "shot" && !trackNames(c).length) meta.push("без звука");
+    $("#clip-meta").textContent = meta.join(" · ");
+    $("#clip-meta").title = c.kind === "shot" ? "" : [size, sound.join(", ")].filter(Boolean).join(" · ");
 
     stage.classList.toggle("demo", !!c.demo);
     stage.classList.toggle("show-video", !c.demo && c.kind === "video");
@@ -964,16 +1185,14 @@ function main() {
       S.outT = c.duration;
       S.inT = last30 ? Math.max(0, c.duration - 30) : 0;
       S.t = S.inT;
+      opened = { inT: S.inT, outT: S.outT };
     }
-    if (!c.demo) {
-      const url = mediaUrl(c);
-      if (video.getAttribute("src") !== url) {
-        mediaRetries = 0;
-        video.src = url;
-      }
-      video.playbackRate = S.speed;
-      video.currentTime = S.t;
+    const edit = same ? null : edits.get(c);
+    if (edit) {
+      Object.assign(S, { inT: edit.inT, outT: edit.outT, t: edit.t, trackOn: { ...edit.trackOn }, trackVol: { ...edit.trackVol } });
+      mt.load(edit.montage);
     }
+    openVideo(c);
     $("#tc-dur").textContent = fmt(c.duration);
     buildTimeline();
     updateAll();
@@ -1005,6 +1224,8 @@ function main() {
     api.call("frontend_log", { message: `video error ${video.error && video.error.code}: ${S.clip.path}` }).catch(() => {});
   });
   video.addEventListener("ended", () => setPlaying(false));
+  // настоящий кадр на месте — картинка-заместитель больше не нужна
+  video.addEventListener("seeked", () => video.removeAttribute("poster"));
 
   function setPlaying(p) {
     const c = S.clip;
@@ -1164,11 +1385,13 @@ function main() {
   const xToT = (x) => clamp((x / tlW()) * (S.clip ? S.clip.duration : 0), 0, S.clip ? S.clip.duration : 0);
 
   let tlToken = 0;
+  let tlBuiltW = 0;
   function buildTimeline() {
     const c = S.clip;
     const w = tlW();
-    if (!c || c.kind !== "video" || !w) return;
+    if (!c || c.kind !== "video" || !w || winHidden) return;
     const token = ++tlToken;
+    tlBuiltW = w;
 
     const ruler = $("#ruler");
     ruler.innerHTML = "";
@@ -1179,7 +1402,7 @@ function main() {
       d.className = "tick";
       d.style.left = `${tToX(t)}px`;
       d.textContent = fmt(t, 0);
-      if (t === 0) d.style.transform = "none";
+      if (t === 0) d.style.transform = "translateX(8px)"; // иначе его закрывает ползунок
       ruler.append(d);
     }
 
@@ -1259,17 +1482,28 @@ function main() {
   $(".ph-knob").addEventListener("pointerdown", drag((t) => seek(t, true), "grabbing"));
   tl.addEventListener("pointerdown", drag((t) => seek(t, true)));
 
-  function setIn() { if (!S.clip) return; S.inT = clamp(S.t, 0, S.outT - MIN_LEN); updateAll(); }
-  function setOut() { if (!S.clip) return; S.outT = clamp(S.t, S.inT + MIN_LEN, S.clip.duration); updateAll(); }
+  // в монтаже границы отрезка — это его первый и последний куски
+  function setIn() { if (!S.clip || mt.marking()) return; if (mt.active()) return mt.trimBefore(S.t); S.inT = clamp(S.t, 0, S.outT - MIN_LEN); updateAll(); }
+  function setOut() { if (!S.clip || mt.marking()) return; if (mt.active()) return mt.trimAfter(S.t); S.outT = clamp(S.t, S.inT + MIN_LEN, S.clip.duration); updateAll(); }
   $("#btn-in").onclick = setIn;
   $("#btn-out").onclick = setOut;
-  $("#btn-last30").onclick = () => { if (!S.clip) return; S.outT = S.clip.duration; S.inT = Math.max(0, S.outT - 30); seek(S.inT); };
+  $("#btn-last30").onclick = () => {
+    if (!S.clip || mt.marking()) return;
+    const from = Math.max(0, S.clip.duration - 30);
+    if (mt.active()) {
+      mt.trimBefore(from);
+      return seek(Math.max(from, mt.first()));
+    }
+    S.outT = S.clip.duration;
+    S.inT = from;
+    seek(from);
+  };
   $("#btn-reset").onclick = () => { if (!S.clip) return; S.inT = 0; S.outT = S.clip.duration; updateAll(); };
 
   // монтаж: несколько кусков одним файлом (ui/montage.js)
   const mt = window.Montage.create({
-    S, $, tl, tToX, xToT, seek, setPlaying, updateAll, updateExport, renderQuality, showProgress, work, toast, fmt, mb, api, loadClips, audioKeep, audioGains,
-    quality: () => (S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality),
+    S, $, tl, tToX, xToT, seek, setPlaying, updateAll, updateExport, renderQuality, showProgress, work, workDone, toast, fmt, mb, api, loadClips, audioKeep, audioGains,
+    quality: qualityArg, copyFile,
   });
 
   // ---------- звуковые дорожки ----------
@@ -1290,13 +1524,6 @@ function main() {
   function visibleTracks(c) {
     const names = trackNames(c);
     return names.map((name, index) => ({ index, name })).filter((t) => !(t.index === 0 && hasMix(names)));
-  }
-
-  function audioLabel(c) {
-    const names = trackNames(c);
-    if (!names.length) return "без звука";
-    const v = visibleTracks(c).map((t) => t.name.toLowerCase());
-    return v.length <= 3 ? v.join(" + ") : `${v.length} дорожек звука`;
   }
 
   const isOn = (i) => S.trackOn[i] !== false;
@@ -1408,17 +1635,28 @@ function main() {
     paintWave(hi, p, "#4da8ff", g);
   }
 
+  let peaksWait = ""; // для какого файла звук уже разбирается
   async function drawPeaks(c) {
+    if (peaksWait === thumbKey(c)) return;
     const token = ++peaksToken;
-    if (!shownPeaks || shownPeaks.clip !== c) shownPeaks = null;
+    peaksWait = "";
+    if (shownPeaks && shownPeaks.key === thumbKey(c)) {
+      // тот же файл (например, изменился размер окна) — звук заново не разбираем
+      for (const row of $$("#tracks .track")) repaintTrack(row);
+      return;
+    }
+    shownPeaks = null;
+    peaksWait = thumbKey(c);
     let peaks;
     try {
       peaks = c.demo ? demoPeaks(c) : await api.call("audio_peaks", { path: c.path, bins: 600 });
     } catch {
       return;
+    } finally {
+      if (token === peaksToken) peaksWait = "";
     }
-    if (token !== peaksToken || S.clip !== c) return;
-    shownPeaks = Object.assign(peaks, { clip: c });
+    if (token !== peaksToken || !S.clip || thumbKey(S.clip) !== thumbKey(c)) return;
+    shownPeaks = Object.assign(peaks, { key: thumbKey(c) });
     for (const row of $$("#tracks .track")) repaintTrack(row);
     playTracks();
   }
@@ -1462,9 +1700,9 @@ function main() {
   }
 
   // ---------- сохранение отрезка ----------
-  $$("#save-mode .rcard").forEach((b) =>
+  $$("#save-mode .seg-btn").forEach((b) =>
     b.addEventListener("click", () => {
-      $$("#save-mode .rcard").forEach((x) => x.classList.toggle("active", x === b));
+      $$("#save-mode .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
       S.saveMode = b.dataset.m;
     })
   );
@@ -1512,9 +1750,11 @@ function main() {
     const sources = names.includes("Звук системы")
       ? names.filter((name) => name === "Звук системы" || name === "Микрофон")
       : names;
-    $("#sound-export-result").textContent = !n ? summary : single
+    // какие дорожки попадут в файл, видно на таймлайне; перечень — в подсказке
+    $("#sound-export-mode").title = !n ? "" : single
       ? summary + " · " + sources.join(" + ")
       : summary + " · " + names.join(", ");
+    showHint($("#sound-export-result"), n ? "" : summary);
   }
   for (const button of $$("#sound-export-mode button")) {
     button.onclick = () => { S.mixdown = button.dataset.mode === "mix"; updateExport(); };
@@ -1530,6 +1770,12 @@ function main() {
     return { w, h, bitrate };
   }
 
+  /// Строка под полем нужна, только когда есть что сказать: значение, ошибка.
+  function showHint(el, text) {
+    el.textContent = text;
+    el.hidden = !text;
+  }
+
   function renderQuality() {
     $$("#export-quality .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.q === S.exportQuality));
     const c = S.clip;
@@ -1542,19 +1788,20 @@ function main() {
       const own = $("#discord-own");
       if (document.activeElement !== own) own.value = [10, 20, 50, 500].includes(S.discordMb) ? "" : S.discordMb;
       own.placeholder = "своё";
-      if (!c) return (hint.textContent = "");
+      own.parentElement.classList.toggle("active", ![10, 20, 50, 500].includes(S.discordMb));
+      if (!c) return showHint(hint, "");
       const f = sizeFit(mt.active() ? mt.total() : S.outT - S.inT, S.discordMb, exportTracks(c));
       if (!f.ok) {
         hint.classList.add("warn");
-        hint.textContent = `Не влезет в ${S.discordMb} МБ — максимум ${f.maxSecs} с.`;
+        showHint(hint, `Не влезет в ${S.discordMb} МБ — максимум ${f.maxSecs} с`);
       } else {
-        hint.textContent = `${Math.min(f.h, c.height)}p, ≈ ${(f.video / 1e6).toFixed(1)} Мбит/с`;
+        showHint(hint, `${Math.min(f.h, c.height)}p, ≈ ${(f.video / 1e6).toFixed(1)} Мбит/с`);
       }
     } else if (S.exportQuality === "original" || !c) {
-      hint.textContent = "Без потерь, мгновенно";
+      showHint(hint, "");
     } else {
       const o = qualityOut(c, S.exportQuality);
-      hint.textContent = `${o.h}p, ≈ ${(o.bitrate / 1e6).toFixed(1)} Мбит/с`;
+      showHint(hint, `${o.h}p, ≈ ${(o.bitrate / 1e6).toFixed(1)} Мбит/с`);
     }
   }
 
@@ -1598,15 +1845,16 @@ function main() {
     const len = mt.active() ? mt.total() : S.outT - S.inT;
     $("#est-len").textContent = fmt(len, 1);
     $("#est-size").textContent = c.duration > 0 ? mb(estimateSize(c, len)) : "—";
-    const whole = !(S.mixdown && multiTrack(c)) && !mt.active() && S.inT <= 0.01 && S.outT >= c.duration - 0.01 && audioKeep(c) === null && audioGains(c) === null && S.exportQuality === "original";
+    // клип целиком и без изменений: сохранять рядом его копию незачем, а копировать — можно
+    const whole = !(S.mixdown && multiTrack(c)) && !selected(c) && audioKeep(c) === null && audioGains(c) === null;
     const tooLong = S.exportQuality === "discord" && !sizeFit(len, S.discordMb, exportTracks(c)).ok;
-    $("#btn-export").disabled = S.busy || whole || tooLong || (mt.active() && len < 0.1);
+    const no = S.busy || tooLong || mt.marking() || (mt.active() && len < 0.1);
+    $("#btn-copy").disabled = no;
+    for (const id of ["#btn-in", "#btn-out", "#btn-last30"]) $(id).disabled = mt.marking();
+    $("#btn-export").disabled = no || whole;
     if (S.exportQuality === "discord") renderQuality(); // подсказка зависит от длины отрезка
     mt.qualityHint();
-    // подсказка у неактивной кнопки не всплывает — причину пишем рядом
-    $("#export-why").hidden = !whole || S.busy;
-    $("#btn-one").hidden = !multiTrack(c) || mt.active();
-    $("#btn-export").title = whole ? "Выделите на таймлайне нужный кусок, выключите дорожку, измените её громкость или выберите качество" : "Ctrl+S";
+    $("#export-wrap").title = whole ? "Выделите отрезок на таймлайне, выключите дорожку или выберите качество" : "Ctrl+S";
   }
 
   function showProgress(f) {
@@ -1624,12 +1872,13 @@ function main() {
     const c = S.clip;
     if (!c || c.kind !== "video" || S.busy || $("#btn-export").disabled) return;
     if (mt.active()) return mt.save();
+    // клип целиком, только в одну дорожку — ядро не режет его, а сводит звук
+    if (S.saveMode === "copy" && S.mixdown && multiTrack(c) && !selected(c)) return oneTrack([c]);
     const len = S.outT - S.inT;
     const replace = S.saveMode === "replace";
     if (replace && !(await confirmBox("Оставить только отрезок?", `В файле останется ${fmt(len, 1)}, остальное видео удалится.`, "Заменить"))) return;
     S.busy = true;
     updateExport();
-    const reencode = S.exportQuality !== "original";
     work.start(exportAction(replace));
     if (replace) {
       releaseMedia();
@@ -1644,22 +1893,20 @@ function main() {
         mixdown: S.mixdown || S.exportQuality === "discord",
         audioKeep: audioKeep(c),
         audioGains: audioGains(c),
-        quality: S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality,
+        quality: qualityArg(),
       });
       const shift = S.inT - r.start;
-      const note = shift > 0.05 ? ` · начало на ${shift.toFixed(1)} с раньше (ключевой кадр)` : "";
-      const q = !reencode ? "" : S.exportQuality === "discord" ? ` · ${mb(r.clip.size)} из ${S.discordMb} МБ` : ` · ${QUALITY[S.exportQuality].name.toLowerCase()} качество, ${mb(r.clip.size)}`;
-      const sub = `${fmt(r.end - r.start, 1)}${q}${note}`;
-      if (!work.done(`${replace ? "Клип обрезан" : "Отрезок сохранён"} · ${sub}`, r.clip.path)) toast(replace ? "Клип обрезан" : "Отрезок сохранён", sub, "scissors");
+      const note = shift > 0.05 ? `Начало на ${shift.toFixed(1)} с раньше: без потерь режется только по ключевому кадру` : "";
+      const sub = `${fmt(r.end - r.start, 1)} · ${mb(r.clip.size)}${S.exportQuality === "discord" ? ` из ${S.discordMb} МБ` : ""}`;
+      if (!work.done(sub, r.clip.path, note)) toast(replace ? "Клип обрезан" : "Отрезок сохранён", sub, "scissors", copyAction(r.clip.path));
       await loadClips(r.clip.path);
     } catch (e) {
       work.fail();
       if (cancelled(e)) toast("Сохранение отменено", replace ? "Клип остался как был" : "", "info");
       else toast("Не удалось сохранить отрезок", String(e), "error");
-      if (replace) selectClip(c);
+      if (replace) selectClip(c, true); // отрезок остаётся выделенным
     } finally {
-      S.busy = false;
-      updateExport();
+      workDone();
     }
   }
   $("#btn-export").onclick = exportClip;
@@ -1734,12 +1981,12 @@ function main() {
   async function copyShotImage(b64) {
     try {
       await api.call("copy_image", { pngBase64: b64 });
-      toast("Скопировано", "Ctrl+V вставит картинку в чат", "copy");
+      toast("Скопировано", "Ctrl+V", "copy");
     } catch (e) {
       toast("Не получилось скопировать", String(e), "error");
     }
   }
-  $("#btn-shot-copy").onclick = async () => {
+  async function copyShot() {
     const c = S.clip;
     if (!c || c.kind !== "shot") return;
     try {
@@ -1757,32 +2004,72 @@ function main() {
       await copyShotImage(cv.toDataURL("image/png").split(",")[1]);
     } catch (e) {
       // не вышло картинкой — копируем файл, его тоже можно вставить в Discord
-      $("#btn-copy").click();
+      copyFile(c.path);
     }
-  };
+  }
+  $("#btn-shot-copy").onclick = copyShot;
 
-  // ---------- действия с клипом ----------
-  $("#btn-copy").onclick = async () => {
-    const c = S.clip;
-    if (!c || S.busy) return;
-    const one = multiTrack(c) || (c.kind === "video" && (audioKeep(c) !== null || audioGains(c) !== null));
+  // ---------- копирование: выделенное — одним файлом в буфер обмена ----------
+  const isOpen = (c) => !!S.clip && samePath(c.path, S.clip.path);
+  function qualityArg() {
+    return S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality;
+  }
+
+  /// Что выделено в открытом клипе: куски [[начало, конец], …]. null — клип целиком, как есть.
+  function selected(c) {
+    if (c.kind !== "video" || !isOpen(c)) return null;
+    if (mt.active()) return mt.pairs();
+    const all = S.inT <= 0.01 && S.outT >= c.duration - 0.01;
+    return all && S.exportQuality === "original" ? null : [[S.inT, S.outT]];
+  }
+
+  /// Файл для отправки. Звук — одной дорожкой: Discord и плееры играют только первую.
+  /// how: "copy" — в буфер обмена, "share" — только путь (для перетаскивания).
+  async function share(how, c, pieces) {
+    const args = { path: c.path, audioKeep: isOpen(c) ? audioKeep(c) : null, audioGains: isOpen(c) ? audioGains(c) : null };
+    if (pieces) {
+      try {
+        return { path: await api.call(`${how}_trim`, { ...args, pieces, quality: qualityArg() }), cut: true };
+      } catch (e) {
+        // ядро старше интерфейса и отрезков не отдаёт — остаётся клип целиком
+        if (!/^Command \S+ not found|^нет команды/.test(String(e))) throw e;
+      }
+    }
+    return { path: await api.call(how === "copy" ? "copy_clip" : "share_copy", args), cut: false };
+  }
+
+  async function copying(run, name) {
+    if (S.busy) return;
     S.busy = true;
-    if (one) work.start("Готовлю файл с одной дорожкой…");
+    updateExport();
+    work.start("Копирую…");
     try {
-      await api.call("copy_clip", { path: c.path, audioKeep: c === S.clip ? audioKeep(c) : null, audioGains: c === S.clip ? audioGains(c) : null });
-      work.fail(); // для копирования «Готово» не нужно — скажет уведомление
-      toast("Файл скопирован", one ? "Голос и игра на одной дорожке — вставьте через Ctrl+V в Discord или Telegram" : "Вставьте его в Discord или Telegram через Ctrl+V", "copy");
+      toast(name(await run()), "Ctrl+V", "copy");
     } catch (e) {
-      work.fail();
       if (cancelled(e)) toast("Копирование отменено", "", "info");
       else toast("Не удалось скопировать", String(e), "error");
     } finally {
-      S.busy = false;
-      updateExport();
+      work.fail(); // «Готово» здесь не нужно — скажет уведомление
+      workDone();
     }
-  };
+  }
+  /// «Копировать» и Ctrl+C.
+  function copySelection() {
+    const c = S.clip;
+    if (!c || c.broken) return;
+    if (c.kind === "shot") return copyShot();
+    if ($("#btn-copy").disabled) return;
+    const pieces = selected(c), montage = mt.active();
+    return copying(() => share("copy", c, pieces), (r) => (!r.cut ? "Клип скопирован" : montage ? "Монтаж скопирован" : "Отрезок скопирован"));
+  }
+  /// Готовый файл целиком (только что сохранённый).
+  function copyFile(path) {
+    return copying(() => api.call("copy_clip", { path, audioKeep: null, audioGains: null }), () => "Скопировано");
+  }
+  const copyAction = (path) => ({ label: "Копировать", run: () => copyFile(path) });
+  $("#btn-copy").onclick = copySelection;
 
-  // ---------- «Одна дорожка»: копия рядом с клипом для отправки из папки ----------
+  // ---------- «В одну дорожку»: копия рядом с клипом для отправки из папки ----------
   /// В клипе несколько звуковых дорожек — плееры и мессенджеры сыграют только первую.
   function multiTrack(c) {
     return !!c && c.kind === "video" && !c.broken && (c.audioTracks || 0) > 1;
@@ -1793,24 +2080,23 @@ function main() {
     if (!list.length || S.busy) return;
     S.busy = true;
     updateExport();
-    work.start(list.length === 1 ? "Делаю копию с одной дорожкой…" : `Делаю копии с одной дорожкой (${list.length})…`);
+    work.start(list.length === 1 ? "Сохраняю копию…" : `Сохраняю копии (${list.length})…`);
     try {
       const single = list.length === 1 && list[0] === S.clip;
       const r = await api.call("one_track_clips", { paths: list.map((c) => c.path), audioKeep: single ? audioKeep(list[0]) : null, audioGains: single ? audioGains(list[0]) : null });
-      const sub = r.length === 1 ? `${clipTitle(r[0])} · ${mb(r[0].size)}` : `${r.length} шт. рядом с оригиналами`;
-      if (!work.done(sub, r[0].path)) toast("Копия с одной дорожкой готова", sub, "check");
+      const one = r.length === 1;
+      const sub = one ? `${clipTitle(r[0])} · ${mb(r[0].size)}` : `${r.length} шт. рядом с оригиналами`;
+      if (!work.done(sub, r[0].path)) toast(one ? "Копия сохранена" : "Копии сохранены", sub, "check", one ? copyAction(r[0].path) : null);
       S.picked.clear();
       await loadClips(list.length === 1 ? r[0].path : undefined);
     } catch (e) {
       work.fail();
       if (cancelled(e)) toast("Отменено", "", "info");
-      else toast("Не удалось сделать копию", String(e), "error");
+      else toast("Не удалось сохранить копию", String(e), "error");
     } finally {
-      S.busy = false;
-      updateExport();
+      workDone();
     }
   }
-  $("#btn-one").onclick = () => oneTrack([S.clip]);
   $("#pick-one").onclick = () => oneTrack(S.clips.filter((c) => S.picked.has(c.path)));
   $("#btn-reveal").onclick = () => S.clip && call("reveal_clip", { path: S.clip.path }, "Не удалось открыть папку");
 
@@ -1839,9 +2125,12 @@ function main() {
     if (current) releaseMedia();
     list.forEach((c) => thumbs.forget(c.path));
     try {
-      const r = await api.call("delete_clips", { paths: [...paths] });
+      const r = await fileOp("delete_clips", { paths: [...paths] });
       S.picked.clear();
-      if (current) S.clip = null;
+      if (current) {
+        keepEdits(); // клип могут вернуть из корзины
+        S.clip = null;
+      }
       const title = r.count === 1 ? "В корзине" : `В корзине: ${r.count} шт.`;
       const sub = r.count === 1 ? clipTitle(list[0]) : mb(r.bytes);
       toast(title, sub, "trash", {
@@ -1849,7 +2138,7 @@ function main() {
         ms: 9000,
         run: async () => {
           try {
-            const back = await api.call("undo_delete", { batch: r.batch });
+            const back = await fileOp("undo_delete", { batch: r.batch });
             toast("Возвращено", back.length === 1 ? "Клип снова в списке" : `${back.length} шт. снова в списке`, "check");
             await loadClips(back[0]);
           } catch (e) {
@@ -1861,7 +2150,7 @@ function main() {
       await loadClips(current ? next && next.path : S.clip && S.clip.path);
     } catch (e) {
       toast("Не удалось удалить", String(e), "error");
-      if (current && list.length === 1) selectClip(list[0]);
+      if (current && S.clip) selectClip(S.clip, true);
     }
   }
   $("#btn-delete").onclick = () => deleteClip();
@@ -1890,9 +2179,18 @@ function main() {
       return;
     }
     try {
-      const e = await api.call("rename_clip", { path: c.path, name });
+      const e = await fileOp("rename_clip", { path: c.path, name });
       thumbs.forget(c.path);
-      await loadClips(e.path);
+      edits.move(c.path, e);
+      const cv = listThumbs.get(thumbKey(c));
+      if (cv) listThumbs.set(thumbKey(e), cv);
+      if (cv && !c.hidden && savedThumbs.allow(e)) savedThumbs.put(e, cv);
+      // тот же клип под новым именем: отрезок, монтаж и место остаются
+      if (S.clip === c) {
+        if (S.unveiled === c.path) S.unveiled = e.path;
+        S.clip = { ...c, path: e.path, name: e.name, modified: e.modified };
+        await loadClips(e.path);
+      } else await loadClips();
     } catch (err) {
       toast("Не удалось переименовать", String(err), "error");
       title.textContent = clipTitle(c);
@@ -1941,7 +2239,7 @@ function main() {
       else if (S.t >= c.duration) { S.t = c.duration; setPlaying(false); }
       updateAll();
     }
-    if (c && c.demo && c.kind === "video") api.drawDemo(vctx, vc.width, vc.height, S.t, c);
+    if (c && c.demo) api.drawDemo(vctx, vc.width, vc.height, c.kind === "video" ? S.t : 10, c);
     if (MODE === "browser") drawGameBg(now);
     if (MODE === "browser" || S.playing) requestAnimationFrame(frame);
     else frameOn = false;
@@ -1996,9 +2294,10 @@ function main() {
 
   function showBufMem(s, minutes) {
     const tracks = (S.state.capture && S.state.capture.audio && S.state.capture.audio.length) || 1;
-    const m = bufferMem(bitrate(s), minutes, tracks, S.state.memTotal);
+    const m = bufferMem(bitrate(s), minutes, tracks, S.state.memTotal, S.state.peakRatio || undefined);
     const el = $("#buf-mem");
     el.textContent = m.text;
+    el.title = m.warn ? "Игре может не хватить памяти. Уменьшите длину или качество" : "";
     el.classList.toggle("warn-text", m.warn);
   }
 
@@ -2031,7 +2330,7 @@ function main() {
     if (s.systemAudio) recorded.push("Звук системы");
     if (s.mic) recorded.push("Микрофон");
     if (s.audioMode === "advanced") recorded.push(...(s.appTracks || []).filter((t) => t.enabled && t.exe).map((t) => t.name || t.exe));
-    $("#audio-mode-hint").textContent = recorded.length ? "В записи: " + trackCountText(recorded.length) + " · " + recorded.join(", ") : "Запись без звука";
+    $("#audio-mode-hint").textContent = recorded.length ? trackCountText(recorded.length) + " · " + recorded.join(", ") : "Запись без звука";
     $("#apps-section").hidden = s.audioMode !== "advanced";
     $("#set-system-audio").checked = s.systemAudio;
     $("#set-mic").checked = s.mic;
@@ -2043,6 +2342,11 @@ function main() {
       o.value = mics[i].id;
       o.textContent = mics[i].name + (mics[i].isDefault ? " — основной в Windows" : "");
     });
+    if (s.micDevice && !mics.some((m) => m.id === s.micDevice)) {
+      // выбранного микрофона сейчас нет — показываем, какой это был, а не пустую строку
+      const name = micShort(s.micName || "Выбранный микрофон");
+      micSel.append(new Option(S.mics ? `${name} — не найден` : name, s.micDevice));
+    }
     micSel.value = s.micDevice || "";
     micSel.disabled = !s.mic;
     $("#set-mic-gain").value = Math.round(s.micGain * 100);
@@ -2067,11 +2371,12 @@ function main() {
     $("#set-clean-days").value = String(s.cleanMaxDays);
     $$(".clean-row").forEach((r) => r.classList.toggle("disabled", !s.autoClean));
     $$("#set-shot-format .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.v === s.screenshotFormat));
-    $("#shot-format-hint").textContent =
-      s.screenshotFormat === "png" ? "Без потерь, но тяжелее: около 4–6 МБ на снимок 1440p" : "Легче в 5–10 раз (около 0,5–1 МБ), удобно отправлять";
     $("#about-kind").textContent = st.portable ? "portable-версия" : "установленная версия";
     renderUpdate();
-    $$(".keybind").forEach((k) => { if (!k.classList.contains("listening")) k.textContent = s[k.dataset.key]; });
+    $$(".keybind").forEach((k) => { if (!k.classList.contains("listening")) k.textContent = s[k.dataset.key] || "Выключено"; });
+    // настройки может ещё не быть: ядро старше интерфейса
+    $("#row-save-short").hidden = s.hotkeySaveShort === undefined;
+    $("#save-short-off").hidden = !s.hotkeySaveShort;
     const sel = $("#set-monitor");
     const mons = S.monitors.length ? S.monitors : [{ index: s.monitor, name: `Монитор ${s.monitor + 1}`, width: 0, height: 0 }];
     sel.innerHTML = mons.map((m) => `<option value="${m.index}">${m.index + 1}: ${m.name}${m.width ? ` · ${m.width}×${m.height}` : ""}</option>`).join("");
@@ -2175,6 +2480,7 @@ function main() {
     const foot = $("#nav-foot");
     foot.textContent = `Clipback ${v}`;
     foot.classList.toggle("has-update", upd.state === "available");
+    $("#btn-settings").classList.toggle("has-update", upd.state === "available");
     if (upd.state === "available") foot.textContent += ` · есть ${upd.info.version}`;
     $("#upd-title").textContent =
       upd.state === "available" ? `Доступна версия ${upd.info.version}` : upd.state === "loading" ? `Обновление до ${upd.info.version}` : `Версия ${v}`;
@@ -2216,7 +2522,7 @@ function main() {
   $("#btn-report").onclick = async () => {
     try {
       const path = await api.call("save_report");
-      if (path) toast("Отчёт сохранён", "Пришлите этот файл разработчику", "info", { label: "Показать в папке", run: () => call("reveal_report", { path }, "Не удалось открыть папку") });
+      if (path) toast("Отчёт сохранён", "", "check", { label: "Показать в папке", run: () => call("reveal_report", { path }, "Не удалось открыть папку") });
     } catch (e) {
       toast("Не удалось сохранить отчёт", String(e), "error");
     }
@@ -2236,12 +2542,20 @@ function main() {
   api.on("update-progress", (p) => {
     if (p.total) $("#upd-progress").firstElementChild.style.width = `${Math.round((p.done / p.total) * 100)}%`;
   });
-  api.on("update-available", (info) => {
+  function updateFound(info) {
+    if (!info || upd.state === "loading") return;
     upd.info = info;
     upd.state = "available";
     renderUpdate();
-    if (MODE === "window") toast(`Доступна версия ${info.version}`, "Что нового и кнопка «Обновить» — в настройках → Программа", "info");
-  });
+    // проверка идёт каждые 6 часов, а окно открывают заново: об одной версии — не чаще раза в сутки
+    const told = (localStorageGet("clipback.updateTold") || "").split(" ");
+    if (MODE !== "window" || winHidden || info.announced || (told[0] === info.version && Date.now() - told[1] < 864e5)) return;
+    localStorageSet("clipback.updateTold", `${info.version} ${Date.now()}`);
+    toast(`Доступна версия ${info.version}`, "", "info", { label: "Обновить", run: () => openSettings("app") });
+  }
+  api.on("update-available", updateFound);
+  // окна могло не быть, когда нашлось обновление; старая оболочка такой команды не знает
+  api.call("pending_update").then(updateFound).catch(() => {});
   $("#nav-foot").addEventListener("click", () => { if (upd.state === "available") openSettings("app"); });
   $("#set-monitor").addEventListener("change", (e) => saveSettings({ monitor: +e.target.value }));
   $("#set-height").addEventListener("change", (e) => saveSettings({ maxHeight: e.target.value ? +e.target.value : null }));
@@ -2257,14 +2571,51 @@ function main() {
   $$("#set-audio-mode .seg-btn").forEach((b) => b.addEventListener("click", () => saveSettings({ audioMode: b.dataset.v })));
   $("#set-system-audio").addEventListener("change", (e) => saveSettings({ systemAudio: e.target.checked }));
   $("#set-mic").addEventListener("change", (e) => saveSettings({ mic: e.target.checked }));
-  $("#set-mic-device").addEventListener("change", (e) => saveSettings({ micDevice: e.target.value || null }));
+  $("#set-mic-device").addEventListener("change", (e) => {
+    const m = (S.mics || []).find((x) => x.id === e.target.value);
+    S.micState = S.state.micState = null; // о новом микрофоне ядро скажет само
+    saveSettings({ micDevice: e.target.value || null, micName: m ? m.name : null });
+  });
   $("#set-mic-gain").addEventListener("input", (e) => ($("#set-mic-gain-val").textContent = `×${(e.target.value / 100).toFixed(2).replace(/\.?0+$/, "")}`));
   $("#set-mic-gain").addEventListener("change", (e) => saveSettings({ micGain: e.target.value / 100 }));
 
   function refreshMics() {
     api.call("mic_blocked").then((b) => { S.micBlocked = !!b; renderMicHint(); }).catch(() => {});
-    return api.call("list_mics").then((m) => { S.mics = m; fillSettings(); }).catch(() => {});
+    return api.call("list_mics").then((list) => {
+      S.mics = list;
+      fillSettings();
+      // имя нужно ядру, чтобы узнать микрофон под новым номером; в старых настройках его ещё нет
+      const s = S.state.settings;
+      const m = s.micName === null && list.find((x) => x.id === s.micDevice);
+      if (m) saveSettings({ micName: m.name });
+    }).catch(() => {});
   }
+
+  /// Беда с микрофоном: выбранного нет и пишется другой (substitute) или не пишется никакой (missing).
+  const micShort = (name) => name.replace(/^(?:Микрофон|Microphone) \((.+)\)$/, "$1"); // «Микрофон (fifine)» → «fifine»
+  function micTrouble() {
+    const m = S.state.micState || S.micState;
+    return m && m.state !== "ok" && S.state.settings.mic ? m : null;
+  }
+  let micTold = "";
+  function tellMic() {
+    const m = micTrouble();
+    const now = m ? `${m.state}|${m.name || ""}` : "";
+    if (winHidden || now === micTold) return;
+    const before = micTold;
+    micTold = now;
+    // когда голоса нет совсем, об этом говорит плашка — она не уходит сама
+    if (m && m.state === "substitute") {
+      toast("Микрофон не найден", m.name ? `Пишется «${micShort(m.name)}»` : "Пишется другой", "error", { label: "Выбрать", run: () => openSettings("audio") });
+    } else if (!m && before) toast("Микрофон снова пишется", "", "check");
+  }
+  api.on("mic-state", (m) => {
+    S.micState = m;
+    if (!S.state) return;
+    S.state.micState = m;
+    renderState();
+    tellMic();
+  });
 
   function currentMic() {
     const s = S.state && S.state.settings;
@@ -2276,22 +2627,28 @@ function main() {
   function renderMicHint() {
     const s = S.state.settings;
     const m = currentMic();
-    let hint = "Скажите что-нибудь — нижняя полоска показывает, что попадёт в запись. В паузах она может стоять: фон убирает шумоподавление";
+    let hint = "", tip = ""; // tip — что делать, подробно
     let warn = false;
+    const trouble = micTrouble();
     const lost = S.micLost >= 3; // Windows слышит, а в запись идут нули
     let fix = false;
-    if (!s.mic) hint = "Микрофон выключен";
+    if (!s.mic) hint = "";
     else if (S.micBlocked)
-      (hint = "Windows запретила приложениям микрофон — в запись идёт тишина. Нажмите, чтобы открыть настройки, и включите «Разрешить классическим приложениям доступ к микрофону»"),
+      (hint = "Windows не даёт доступ к микрофону, пишется тишина. Открыть параметры"),
+        (tip = "Включите «Разрешить классическим приложениям доступ к микрофону»"),
         (warn = true), (fix = true);
-    else if (!S.state.recording) hint = "Включите запись буфера, чтобы видеть уровень";
-    else if (m && m.muted) (hint = "Микрофон выключен в Windows (Параметры → Звук → Ввод)"), (warn = true);
+    else if (!S.state.recording) hint = "Запись буфера выключена";
+    else if (trouble && trouble.state === "missing") (hint = "Микрофон не отвечает, голос не пишется"), (warn = true);
+    else if (trouble) (hint = `Пишется «${micShort(trouble.name || "другой микрофон")}»`), (tip = "Выбранный микрофон не найден"), (warn = true);
+    else if (m && m.muted) (hint = "Микрофон выключен в Windows"), (tip = "Параметры → Звук → Ввод"), (warn = true);
     else if (lost)
-      (hint = "Микрофон слышен в Windows, а в запись идёт тишина. Выберите микрофон заново; если не поможет — проверьте шумоподавление (fifine Genie, NVIDIA Broadcast)"),
+      (hint = "В запись идёт тишина. Выберите микрофон заново"),
+        (tip = "Windows микрофон слышит. Если выбор не поможет, проверьте шумоподавление: fifine Genie, NVIDIA Broadcast"),
         (warn = true);
     else if (m && m.volume < 0.5 && !s.micAgc)
-      (hint = `Громкость микрофона в Windows всего ${Math.round(m.volume * 100)}% — если вас тихо слышно, поднимите её или усиление ниже`), (warn = true);
-    $("#mic-hint").textContent = hint;
+      (hint = `Громкость микрофона в Windows всего ${Math.round(m.volume * 100)} %`), (tip = "Если вас тихо слышно, поднимите её или усиление ниже"), (warn = true);
+    showHint($("#mic-hint"), hint);
+    $("#mic-hint").title = tip;
     $("#mic-hint").classList.toggle("warn-text", warn && s.mic);
     $("#mic-hint").classList.toggle("link-text", fix && s.mic);
     $("#mic-hint").onclick = fix && s.mic ? () => api.call("open_mic_privacy").catch(() => {}) : null;
@@ -2300,7 +2657,7 @@ function main() {
   // индикатор уровня: опрашиваем, пока открыта вкладка «Звук»
   let meterTimer = null;
   function syncMeter() {
-    const on = $("#settings").classList.contains("open") && $(".tab.active") && $(".tab.active").dataset.tab === "audio";
+    const on = !winHidden && $("#settings").classList.contains("open") && $(".tab.active") && $(".tab.active").dataset.tab === "audio";
     if (on && !meterTimer) {
       meterTimer = setInterval(async () => {
         let levels = [];
@@ -2423,11 +2780,12 @@ function main() {
     const combo = [...mods, key].join("+");
     const field = capturing.dataset.key;
     const s = S.state.settings;
-    const clash = ["hotkeyOverlay", "hotkeySave", "hotkeyScreenshot", "hotkeyRecord"].find((k) => k !== field && s[k].toLowerCase() === combo.toLowerCase());
+    const clash = $$(".keybind").find((k) => k.dataset.key !== field && (s[k.dataset.key] || "").toLowerCase() === combo.toLowerCase());
     stopKeyCapture();
-    if (clash) return toast("Сочетание уже занято", `${combo} используется для другого действия`, "error");
+    if (clash) return toast("Сочетание уже занято", `${combo} — «${clash.closest(".opt").querySelector("b").textContent}»`, "error");
     saveSettings({ [field]: combo });
   }
+  $("#save-short-off").onclick = () => saveSettings({ hotkeySaveShort: "" });
   function stopKeyCapture() {
     if (!capturing) return;
     capturing.classList.remove("listening");
@@ -2452,6 +2810,15 @@ function main() {
     const el = $("#clip-list .clip.active");
     if (el) el.focus({ preventScroll: true });
   }
+  /// Клавиша нужна самому полю. После щелчка по переключателю или ползунку фокус остаётся на нём,
+  /// но забирать у плеера все клавиши он не должен — только свои.
+  function ownKey(e) {
+    const f = e.target.closest && e.target.closest("input, textarea, select, [contenteditable=true]");
+    if (!f) return false;
+    if (f.type === "checkbox") return e.code === "Space";
+    if (f.type === "range") return /^(Arrow|Page|Home|End)/.test(e.code);
+    return true;
+  }
   addEventListener("keydown", (e) => {
     if (MODE === "browser" && e.altKey && e.code === "KeyZ") {
       e.preventDefault();
@@ -2460,13 +2827,14 @@ function main() {
       return;
     }
     if (document.body.classList.contains("closed")) return;
-    if (e.target.closest && e.target.closest("input, select, [contenteditable=true]")) return;
+    if (ownKey(e)) return;
     if ($("#confirm").classList.contains("open")) {
       if (e.key === "Escape") closeConfirm(false);
       return;
     }
     if (mt.key(e)) return;
     if (e.key === "Escape") {
+      if (work.dismiss()) return;
       if ($("#settings").classList.contains("open")) return closeSettings();
       if (S.picked.size) return pickClear();
       if (isFullView()) return setFullView(false);
@@ -2501,6 +2869,9 @@ function main() {
           renderClipList();
         }
         break;
+      case "KeyC":
+        if (e.ctrlKey && !e.repeat) { e.preventDefault(); copySelection(); }
+        break;
       case "KeyS":
         if (e.ctrlKey) { e.preventDefault(); exportClip(); }
         else saveFrame();
@@ -2525,23 +2896,50 @@ function main() {
     S.state.diskFree = x.diskFree;
     renderState(true);
   });
-  // спрятанное окно (оверлей, главное в трее) список не перечитывает — только когда его покажут
-  let winHidden = MODE === "overlay";
-  let clipsDirty = false;
   const clipsChanged = () => {
-    if (winHidden) clipsDirty = true;
-    else loadClips();
+    if (fileOps) clipsDirty = true;
+    else loadClips().catch(() => {});
   };
-  const winShown = () => {
+  function winShown() {
+    if (!winHidden) return;
     winHidden = false;
-    if (clipsDirty) { clipsDirty = false; loadClips(); }
-  };
+    renderState(true);
+    syncMeter();
+    if (upd.state === "available") updateFound(upd.info); // нашлось, пока окно было спрятано
+    tellMic();
+    if (clipsDirty) loadClips().catch(() => {}).finally(unparkMedia);
+    else unparkMedia();
+    resumeThumbs();
+  }
+  function winGone() {
+    winHidden = true;
+    setPlaying(false);
+    syncMeter();
+    // скрытая запись снова под «мылом»
+    if (S.unveiled) {
+      S.unveiled = null;
+      renderVeil();
+    }
+    parkMedia();
+    saveSession();
+  }
   api.on("clips-changed", clipsChanged);
   api.on("main-shown", winShown);
-  window.addEventListener("focus", winShown);
+  // Свёрнутое окно развернули — об этом говорит только фокус. Но фокус приходит и в окно,
+  // созданное спрятанным, поэтому сначала спрашиваем у самого окна, видно ли его.
+  async function checkShown() {
+    if (!winHidden || MODE !== "window") return;
+    const visible = await window.__TAURI__.window.getCurrentWindow().isVisible().catch(() => false);
+    if (visible) winShown();
+  }
+  window.addEventListener("focus", checkShown);
+  // Окно в трее закроется совсем, если ответить «нет». Границы и монтаж страница помнит сама,
+  // а вот правки скриншота и начатое сохранение пропали бы.
+  window.__CLIPBACK_BUSY__ = () => S.busy || upd.state === "loading" || $("#app").classList.contains("busy-work") || window.ImageEditor.dirty();
   api.on("clip-saved", (path) => {
     if (MODE === "browser") toast("Повтор сохранён", "", "replay");
     S.pendingSelect = path;
+    S.pendingSeen = !winHidden;
     clipsChanged();
   });
   api.on("overlay-will-show", () => document.documentElement.classList.remove("overlay-open"));
@@ -2558,20 +2956,28 @@ function main() {
       api.call("window_painted").catch(() => {});
     }));
     winHidden = false;
-    clipsDirty = false;
-    loadClips();
+    renderState(true);
+    syncMeter();
+    loadClips().catch(() => {}).finally(unparkMedia);
+    resumeThumbs();
   });
   api.on("overlay-hide", () => {
     document.documentElement.classList.remove("overlay-open");
     setPlaying(false);
   });
-  api.on("overlay-hidden", () => { winHidden = true; setPlaying(false); });
-  // главное окно закрыли в трей или свернули — видео не должно играть дальше
-  api.on("main-hidden", () => { winHidden = true; setPlaying(false); });
+  api.on("overlay-hidden", winGone);
+  // главное окно закрыли в трей или свернули
+  api.on("main-hidden", winGone);
   // щелчок мимо окна Clipback закрывает оверлей
   $("#backdrop").addEventListener("pointerdown", () => call("hide_overlay_cmd"));
 
   // ---------- старт ----------
+  if (session) {
+    S.filter = ["video", "shot"].includes(session.filter) ? session.filter : "all";
+    S.game = session.game || null;
+    S.favOnly = !!session.favOnly;
+    $$("#clip-filter .seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.f === S.filter));
+  }
   (async () => {
     renderVolume();
     resizeCanvas();
@@ -2582,6 +2988,7 @@ function main() {
       toast("Нет связи с ядром", String(e), "error");
     }
     await loadClips().catch(() => {});
+    checkShown(); // страницу могли перезагрузить, когда окно уже открыто
     kickFrames();
   })();
 }

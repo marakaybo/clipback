@@ -1,5 +1,5 @@
 // Слой «идёт сохранение» поверх видео: название действия, проценты, полоса, «Отмена».
-// В конце — короткое «Готово» с «Показать в папке». Быстрые действия (меньше четверти
+// В конце — короткое «Готово»: сразу копировать или показать в папке. Быстрые действия (меньше четверти
 // секунды) слой не показывают вовсе — хватает обычного уведомления.
 
 (function () {
@@ -23,11 +23,11 @@
     },
   };
 
-  /// Управление слоем. `el` — корень слоя (#work), `h` — { api, reveal(path) }.
+  /// Управление слоем. `el` — корень слоя (#work), `h` — { api, reveal(path), copy(path) }.
   function create(el, h) {
     const q = (s) => el.querySelector(s);
     const name = q(".work-name"), pct = q(".work-pct"), fill = q(".progress-fill"), sub = q(".work-sub");
-    const cancel = q(".work-cancel"), reveal = q(".work-reveal"), close = q(".work-close");
+    const cancel = q(".work-cancel"), reveal = q(".work-reveal"), copy = q(".work-copy"), close = q(".work-close");
     let job = null;
     let showT = 0, hideT = 0;
 
@@ -37,9 +37,10 @@
       pct.textContent = job.finished ? "" : `${Work.percent(job.f)} %`;
       fill.style.width = `${Work.percent(job.f, job.finished)}%`;
       sub.textContent = job.sub || "";
+      sub.title = job.tip || "";
       sub.hidden = !job.sub;
       cancel.hidden = job.finished || !job.cancel;
-      reveal.hidden = !job.finished || !job.path;
+      reveal.hidden = copy.hidden = !job.finished || !job.path;
       close.hidden = !job.finished;
       el.classList.toggle("done", !!job.finished);
     }
@@ -64,11 +65,20 @@
       cancel.textContent = "Отменяю…";
       h.api.call("cancel_export").catch(() => {});
     };
-    reveal.onclick = () => {
-      if (job && job.path) h.reveal(job.path);
+    const finish = (act) => () => {
+      const path = job && job.path;
       hide();
+      if (path) act(path);
     };
+    reveal.onclick = finish(h.reveal);
+    copy.onclick = finish(h.copy);
     close.onclick = hide;
+    el.addEventListener("pointerdown", (e) => e.target === el && job && job.finished && hide());
+    // сам не уходит, пока на него смотрят: мышь над окошком
+    const fade = () => {
+      if (q(".work-box").matches(":hover")) hideT = setTimeout(fade, 1000);
+      else hide();
+    };
 
     return {
       /// Начать: `action` — «Сохраняю отрезок…». Слой появится, если работа затянется.
@@ -99,12 +109,13 @@
         render();
       },
       /// Готово. Если слой так и не показался (быстро), вернёт false — хватит уведомления.
-      done(subText, path) {
+      /// tip — подробность в подсказке.
+      done(subText, path, tip) {
         document.getElementById("app").classList.remove("busy-work");
         if (!job || !job.shown) return hide(), false;
-        Object.assign(job, { finished: true, sub: subText, path });
+        Object.assign(job, { finished: true, sub: subText, path, tip });
         render();
-        hideT = setTimeout(hide, 4500);
+        hideT = setTimeout(fade, 7000); // хватает, чтобы дотянуться до «Копировать»
         return true;
       },
       /// Ошибка или отмена — слой просто убирается (о причине скажет уведомление).
@@ -112,6 +123,8 @@
         document.getElementById("app").classList.remove("busy-work");
         hide();
       },
+      /// Убрать «Готово» (Esc). false — убирать нечего.
+      dismiss: () => !!job && !!job.finished && (hide(), true),
       active: () => !!job && !job.finished,
     };
   }

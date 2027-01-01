@@ -10,15 +10,11 @@
   const COLORS = ["#ff5c5c", "#ffd43b", "#5ad17a", "#6cc4ff", "#ffffff", "#16181c"];
   const SIZES = { s: 1, m: 2, l: 3.5 };
   const KEYS = { KeyV: "move", KeyP: "pen", KeyH: "marker", KeyA: "arrow", KeyR: "rect", KeyT: "text", KeyB: "pixel", KeyC: "crop" };
-  const HINTS = {
-    move: "Перетащите объект, чтобы сдвинуть. Двойной щелчок по тексту — изменить, Delete — удалить",
-    pen: "Рисуйте мышью",
-    marker: "Проведите по важному. С Shift — ровная линия",
-    arrow: "Потяните от начала к острию",
-    rect: "Обведите область",
-    text: "Щёлкните, где нужен текст. Готовый текст можно перетащить, двойной щелчок — изменить",
-    pixel: "Выделите то, что нужно скрыть: ник, чат, личные данные",
-    crop: "Выделите нужную область и нажмите «Обрезать»",
+  // подсказки к кнопкам: чем инструмент пользуется, по названию не видно
+  const TIPS = {
+    move: "Двойной щелчок по тексту — изменить, Delete — удалить",
+    text: "Щёлкните, где нужен текст",
+    crop: "Выделите область и нажмите «Обрезать»",
   };
 
   const root = $("#editor");
@@ -575,8 +571,6 @@
     $("#ed-save-bar").hidden = cropping;
     const c = cropping ? E.cropDraft || crop() : crop();
     $("#ed-size-info").textContent = `${Math.round(c.w)}×${Math.round(c.h)}`;
-    $("#ed-hint").textContent = HINTS[E.tool] || "";
-    $("#ed-hint").title = HINTS[E.tool] || "";
     const dirty = E.undo.length > 0;
     $("#ed-save-copy").disabled = !dirty;
     $("#ed-save-replace").disabled = !dirty;
@@ -584,7 +578,10 @@
 
   const COLOR_NAMES = ["Красный", "Жёлтый", "Зелёный", "Голубой", "Белый", "Чёрный"];
   $("#ed-colors").innerHTML = COLORS.map((c, i) => `<button data-color="${c}" style="--c:${c}" title="${COLOR_NAMES[i]} (${i + 1})" aria-label="${COLOR_NAMES[i]}"></button>`).join("");
-  $$("#ed-tools [data-tool]").forEach((b) => (b.onclick = () => setTool(b.dataset.tool)));
+  $$("#ed-tools [data-tool]").forEach((b) => {
+    b.onclick = () => setTool(b.dataset.tool);
+    if (TIPS[b.dataset.tool]) b.title += "\n" + TIPS[b.dataset.tool];
+  });
   $$("#ed-colors button").forEach((b) => (b.onclick = () => applyStyle({ color: b.dataset.color })));
   $$("#ed-sizes button").forEach((b) => (b.onclick = () => applyStyle({ size: b.dataset.size })));
   $("#ed-undo").onclick = undo;

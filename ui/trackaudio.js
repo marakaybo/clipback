@@ -113,7 +113,11 @@
 
     function play() {
       if (!active || !moving() || !els.length) return;
-      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+      if (ctx.state === "suspended") {
+        // сначала просыпается звук, потом дорожки — иначе они стартуют с опозданием
+        ctx.resume().then(() => ctx.state === "running" && play()).catch(() => {});
+        return;
+      }
       sync(false);
       for (const e of els) if (e.a.paused && e.a.readyState >= 1) e.a.play().catch(() => {});
     }
@@ -218,6 +222,10 @@
         userMuted = m;
         muteVideo();
         out();
+      },
+      /// Окно спрятали: звуковой поток тоже отпускаем, play() его разбудит.
+      sleep() {
+        if (ctx && ctx.state === "running") ctx.suspend().catch(() => {});
       },
       active: () => active,
       latency,
