@@ -19,7 +19,9 @@
 }
 .mt-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 8px 0 0; }
 .mt-tools .mt-range { color: var(--accent-text); background: var(--accent-wash); }
-.mt-prompt { color: var(--text-2); font-size: var(--fs-sm); }
+.mt-tools .btn-wrap { flex: none; }
+.mt-prompt { color: var(--accent-text); font-size: var(--fs-sm); }
+.mt-prompt:empty { display: none; }
 .mt-keys { position: relative; font-size: var(--fs-sm); color: var(--text-3); }
 .mt-keys summary { cursor: pointer; padding: 4px; }
 .mt-hint {
@@ -29,7 +31,6 @@
 }
 .mt-hint kbd { font: 600 var(--fs-xs) var(--mono); padding: 0 5px; border-radius: var(--r-sm); background: var(--s3); color: var(--text-2); }
 .mt-count { margin-top: 2px; color: var(--accent-text); font-variant-numeric: tabular-nums; }
-.mt-source { margin-top: 6px; color: var(--text-3); font-size: var(--fs-sm); }
 .mt-preview ol {
   margin: 2px 0 0; padding-left: 28px; max-height: 6.5em; overflow-y: auto;
   color: var(--text-2); font: var(--fs-sm)/1.6 var(--mono);

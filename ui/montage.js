@@ -138,11 +138,11 @@
 
   // ---------- клавиши ----------
   const ACTIONS = [
-    { id: "cut", name: "Разрезать", sub: "в позиции курсора", keys: ["KeyV"] },
-    { id: "left", name: "Убрать слева", sub: "от начала куска до курсора", keys: ["KeyQ"] },
-    { id: "right", name: "Убрать справа", sub: "от курсора до конца куска", keys: ["KeyE"] },
-    { id: "select", name: "Выбор кусков", sub: "щелчок по куску выделяет его", keys: ["KeyA"] },
-    { id: "remove", name: "Убрать выделенный кусок", sub: "остальные смыкаются", keys: ["Delete", "Backspace"] },
+    { id: "cut", name: "Разрезать", tip: "В позиции курсора", keys: ["KeyV"] },
+    { id: "left", name: "Убрать слева", tip: "От начала куска до курсора", keys: ["KeyQ"] },
+    { id: "right", name: "Убрать справа", tip: "От курсора до конца куска", keys: ["KeyE"] },
+    { id: "select", name: "Выбор кусков", tip: "Щелчок по куску выделяет его", keys: ["KeyA"] },
+    { id: "remove", name: "Убрать выделенный кусок", tip: "Остальные смыкаются", keys: ["Delete", "Backspace"] },
   ];
   // клавиши плеера, которые занимать нельзя
   const RESERVED = ["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Comma", "Period", "Escape", "Home", "End", "KeyI", "KeyO", "KeyM", "KeyF", "KeyS", "F2", "Tab", "Enter"];
@@ -187,12 +187,12 @@
     const tools = document.createElement("div");
     tools.className = "mt-tools";
     tools.innerHTML = `
-      <button type="button" class="chip mt-range">Убрать фрагмент…</button>
+      <span class="btn-wrap"><button type="button" class="chip mt-range">Убрать фрагмент…</button></span>
       <button type="button" class="chip mt-cancel" hidden>Отмена</button>
-      <button type="button" class="chip mt-undo" title="Ctrl+Z" disabled>Отменить правку</button>
-      <button type="button" class="chip mt-redo" title="Ctrl+Y" hidden>Повторить</button>
-      <details class="mt-keys"><summary>Клавиши</summary><div class="mt-hint"></div></details>
-      <span class="mt-prompt"></span>`;
+      <span class="mt-prompt mono"></span>
+      <button type="button" class="icon-btn sm mt-undo" title="Отменить правку (Ctrl+Z)" aria-label="Отменить правку" disabled><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+      <button type="button" class="icon-btn sm mt-redo" title="Вернуть правку (Ctrl+Y)" aria-label="Вернуть правку" hidden><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+      <details class="mt-keys"><summary>Клавиши</summary><div class="mt-hint"></div></details>`;
     tl.after(tools);
     const rangeBtn = tools.querySelector(".mt-range");
     const cancelBtn = tools.querySelector(".mt-cancel");
@@ -203,8 +203,8 @@
     const preview = document.createElement("section");
     preview.className = "mt-preview field";
     preview.hidden = true;
-    preview.innerHTML = `<b>В один файл</b><div class="mt-count" role="status"></div>
-      <div class="mt-source">Время в исходном клипе</div><ol aria-label="Время в исходном клипе"></ol>`;
+    preview.innerHTML = `<div class="mt-count" role="status"></div>
+      <ol title="Время в исходном клипе" aria-label="Время в исходном клипе"></ol>`;
     $("#export .panel-head").after(preview);
 
     const start = () => pieces() || [{ s: S.inT, e: S.outT }];
@@ -387,7 +387,6 @@
       if (!ranges.length) summary += " · Всё убрано. Отмените правку.";
       else if (total < 0.1) summary += " · Для сохранения нужно хотя бы 0,1 с.";
       preview.querySelector(".mt-count").textContent = summary;
-      preview.querySelector(".mt-source").hidden = !ranges.length;
       preview.querySelector("ol").replaceChildren(...ranges.map(({ s, e }) => {
         const li = document.createElement("li");
         li.textContent = bounds(s, e);
@@ -441,10 +440,11 @@
         const p = start();
         const canRemove = Cuts.removeRange(p, s, e, minLen()) !== p;
         rangeBtn.disabled = S.busy || !canRemove;
-        prompt.textContent = canRemove ? `Вырезать ${bounds(s, e)}` : "Укажите другой край вырезки на шкале.";
+        prompt.textContent = bounds(s, e);
+        rangeBtn.parentElement.title = canRemove ? "" : "Передвиньте курсор на другой край фрагмента";
       } else {
-        prompt.textContent = M.selecting ? "Щёлкните по куску на шкале." : "Поставьте курсор на начало ненужного фрагмента.";
-        if (active() && !pieces().length) prompt.textContent = "Отмените правку, чтобы вернуть фрагменты.";
+        prompt.textContent = "";
+        rangeBtn.parentElement.title = "Вырезать от этого места: курсор — на начало лишнего фрагмента";
       }
     }
 
@@ -517,7 +517,7 @@
     function fillKeys() {
       if (!box) return;
       box.innerHTML = ACTIONS.map(
-        (a) => `<div class="opt"><div><b>${a.name}</b><small>${a.sub}</small></div><button class="mt-key${capturing === a.id ? " listening" : ""}" data-act="${a.id}">${capturing === a.id ? "Нажмите клавишу…" : keys[a.id].map(keyLabel).join(" / ")}</button></div>`
+        (a) => `<div class="opt" title="${a.tip}"><div><b>${a.name}</b></div><button class="mt-key${capturing === a.id ? " listening" : ""}" data-act="${a.id}">${capturing === a.id ? "Нажмите клавишу…" : keys[a.id].map(keyLabel).join(" / ")}</button></div>`
       ).join("");
       box.querySelectorAll(".mt-key").forEach((b) => (b.onclick = () => {
         capturing = b.dataset.act;
@@ -576,7 +576,8 @@
       // «Оригинал» у монтажа — не копия без потерь: видео перекодируется с битрейтом исходника
       qualityHint() {
         if (M.anchor !== null) $("#btn-export").disabled = true;
-        if (active() && isVideo() && S.exportQuality === "original") $("#quality-hint").textContent = "Как в оригинале, видео пересобирается видеокартой";
+        const original = document.querySelector('#export-quality [data-q="original"]');
+        if (original) original.title = active() ? "Качество как в клипе, видео пересобирается видеокартой" : "Без потерь, мгновенно";
       },
       reset,
       dump,

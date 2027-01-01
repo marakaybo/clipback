@@ -723,7 +723,11 @@ function main() {
     const sel = S.clips.filter((c) => S.picked.has(c.path));
     $("#pick-bar").hidden = sel.length < 1;
     $("#pick-info").textContent = `Выбрано: ${sel.length} · ${mb(sel.reduce((a, c) => a + c.size, 0))}`;
-    $("#pick-hide").textContent = sel.length && sel.every((c) => c.hidden) ? "Показывать" : "Скрыть";
+    const veiled = sel.length > 0 && sel.every((c) => c.hidden);
+    const hide = $("#pick-hide");
+    hide.classList.toggle("on", veiled);
+    hide.title = veiled ? "Снять метку «скрытая»" : "Скрыть — превью будет размыто";
+    hide.setAttribute("aria-label", hide.title);
     $("#pick-one").hidden = !sel.some(multiTrack);
   }
   $("#pick-clear").onclick = pickClear;
@@ -1062,7 +1066,7 @@ function main() {
     if (!c) {
       releaseMedia();
       $("#clip-title").textContent = "";
-      $("#clip-meta").textContent = "";
+      $("#clip-meta").textContent = $("#clip-meta").title = "";
       return;
     }
 
@@ -1070,10 +1074,13 @@ function main() {
     $("#clip-title").dataset.name = c.name;
     renderFav();
     const when = parseName(c.name).when ?? c.modified;
-    $("#clip-meta").textContent =
-      c.kind === "shot"
-        ? `${dayLabel(when)}, ${hhmm(when)} · ${c.width}×${c.height} · ${mb(c.size)}`
-        : `${dayLabel(when)}, ${hhmm(when)} · ${c.width}×${c.height} · ${Math.round(c.fps)} к/с · ${audioLabel(c)} · ${mb(c.size)}`;
+    const size = `${c.width}×${c.height}`, sound = visibleTracks(c).map((t) => t.name);
+    const meta = [`${dayLabel(when)}, ${hhmm(when)}`, mb(c.size)];
+    if (c.kind === "shot") meta.push(size);
+    else if (c.height) meta.push(`${c.height}p`, `${Math.round(c.fps)} к/с`);
+    if (c.kind !== "shot" && !trackNames(c).length) meta.push("без звука");
+    $("#clip-meta").textContent = meta.join(" · ");
+    $("#clip-meta").title = c.kind === "shot" ? "" : [size, sound.join(", ")].filter(Boolean).join(" · ");
 
     stage.classList.toggle("demo", !!c.demo);
     stage.classList.toggle("show-video", !c.demo && c.kind === "video");
@@ -1434,13 +1441,6 @@ function main() {
     return names.map((name, index) => ({ index, name })).filter((t) => !(t.index === 0 && hasMix(names)));
   }
 
-  function audioLabel(c) {
-    const names = trackNames(c);
-    if (!names.length) return "без звука";
-    const v = visibleTracks(c).map((t) => t.name.toLowerCase());
-    return v.length <= 3 ? v.join(" + ") : `${v.length} дорожек звука`;
-  }
-
   const isOn = (i) => S.trackOn[i] !== false;
   const volOf = (i) => S.trackVol[i] ?? 100;
 
@@ -1615,9 +1615,9 @@ function main() {
   }
 
   // ---------- сохранение отрезка ----------
-  $$("#save-mode .rcard").forEach((b) =>
+  $$("#save-mode .seg-btn").forEach((b) =>
     b.addEventListener("click", () => {
-      $$("#save-mode .rcard").forEach((x) => x.classList.toggle("active", x === b));
+      $$("#save-mode .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
       S.saveMode = b.dataset.m;
     })
   );
@@ -1665,9 +1665,11 @@ function main() {
     const sources = names.includes("Звук системы")
       ? names.filter((name) => name === "Звук системы" || name === "Микрофон")
       : names;
-    $("#sound-export-result").textContent = !n ? summary : single
+    // какие дорожки попадут в файл, видно на таймлайне; перечень — в подсказке
+    $("#sound-export-mode").title = !n ? "" : single
       ? summary + " · " + sources.join(" + ")
       : summary + " · " + names.join(", ");
+    showHint($("#sound-export-result"), n ? "" : summary);
   }
   for (const button of $$("#sound-export-mode button")) {
     button.onclick = () => { S.mixdown = button.dataset.mode === "mix"; updateExport(); };
@@ -1683,6 +1685,12 @@ function main() {
     return { w, h, bitrate };
   }
 
+  /// Строка под полем нужна, только когда есть что сказать: значение, ошибка.
+  function showHint(el, text) {
+    el.textContent = text;
+    el.hidden = !text;
+  }
+
   function renderQuality() {
     $$("#export-quality .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.q === S.exportQuality));
     const c = S.clip;
@@ -1695,19 +1703,20 @@ function main() {
       const own = $("#discord-own");
       if (document.activeElement !== own) own.value = [10, 20, 50, 500].includes(S.discordMb) ? "" : S.discordMb;
       own.placeholder = "своё";
-      if (!c) return (hint.textContent = "");
+      own.parentElement.classList.toggle("active", ![10, 20, 50, 500].includes(S.discordMb));
+      if (!c) return showHint(hint, "");
       const f = sizeFit(mt.active() ? mt.total() : S.outT - S.inT, S.discordMb, exportTracks(c));
       if (!f.ok) {
         hint.classList.add("warn");
-        hint.textContent = `Не влезет в ${S.discordMb} МБ — максимум ${f.maxSecs} с.`;
+        showHint(hint, `Не влезет в ${S.discordMb} МБ — максимум ${f.maxSecs} с`);
       } else {
-        hint.textContent = `${Math.min(f.h, c.height)}p, ≈ ${(f.video / 1e6).toFixed(1)} Мбит/с`;
+        showHint(hint, `${Math.min(f.h, c.height)}p, ≈ ${(f.video / 1e6).toFixed(1)} Мбит/с`);
       }
     } else if (S.exportQuality === "original" || !c) {
-      hint.textContent = "Без потерь, мгновенно";
+      showHint(hint, "");
     } else {
       const o = qualityOut(c, S.exportQuality);
-      hint.textContent = `${o.h}p, ≈ ${(o.bitrate / 1e6).toFixed(1)} Мбит/с`;
+      showHint(hint, `${o.h}p, ≈ ${(o.bitrate / 1e6).toFixed(1)} Мбит/с`);
     }
   }
 
@@ -2233,7 +2242,7 @@ function main() {
     if (s.systemAudio) recorded.push("Звук системы");
     if (s.mic) recorded.push("Микрофон");
     if (s.audioMode === "advanced") recorded.push(...(s.appTracks || []).filter((t) => t.enabled && t.exe).map((t) => t.name || t.exe));
-    $("#audio-mode-hint").textContent = recorded.length ? "В записи: " + trackCountText(recorded.length) + " · " + recorded.join(", ") : "Запись без звука";
+    $("#audio-mode-hint").textContent = recorded.length ? trackCountText(recorded.length) + " · " + recorded.join(", ") : "Запись без звука";
     $("#apps-section").hidden = s.audioMode !== "advanced";
     $("#set-system-audio").checked = s.systemAudio;
     $("#set-mic").checked = s.mic;
@@ -2269,8 +2278,6 @@ function main() {
     $("#set-clean-days").value = String(s.cleanMaxDays);
     $$(".clean-row").forEach((r) => r.classList.toggle("disabled", !s.autoClean));
     $$("#set-shot-format .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.v === s.screenshotFormat));
-    $("#shot-format-hint").textContent =
-      s.screenshotFormat === "png" ? "Без потерь, но тяжелее: около 4–6 МБ на снимок 1440p" : "Легче в 5–10 раз (около 0,5–1 МБ), удобно отправлять";
     $("#about-kind").textContent = st.portable ? "portable-версия" : "установленная версия";
     renderUpdate();
     $$(".keybind").forEach((k) => { if (!k.classList.contains("listening")) k.textContent = s[k.dataset.key]; });
@@ -2478,22 +2485,25 @@ function main() {
   function renderMicHint() {
     const s = S.state.settings;
     const m = currentMic();
-    let hint = "Скажите что-нибудь — нижняя полоска показывает, что попадёт в запись. В паузах она может стоять: фон убирает шумоподавление";
+    let hint = "", tip = ""; // tip — что делать, подробно
     let warn = false;
     const lost = S.micLost >= 3; // Windows слышит, а в запись идут нули
     let fix = false;
-    if (!s.mic) hint = "Микрофон выключен";
+    if (!s.mic) hint = "";
     else if (S.micBlocked)
-      (hint = "Windows запретила приложениям микрофон — в запись идёт тишина. Нажмите, чтобы открыть настройки, и включите «Разрешить классическим приложениям доступ к микрофону»"),
+      (hint = "Windows не даёт доступ к микрофону, пишется тишина. Открыть параметры"),
+        (tip = "Включите «Разрешить классическим приложениям доступ к микрофону»"),
         (warn = true), (fix = true);
-    else if (!S.state.recording) hint = "Включите запись буфера, чтобы видеть уровень";
-    else if (m && m.muted) (hint = "Микрофон выключен в Windows (Параметры → Звук → Ввод)"), (warn = true);
+    else if (!S.state.recording) hint = "Запись буфера выключена";
+    else if (m && m.muted) (hint = "Микрофон выключен в Windows"), (tip = "Параметры → Звук → Ввод"), (warn = true);
     else if (lost)
-      (hint = "Микрофон слышен в Windows, а в запись идёт тишина. Выберите микрофон заново; если не поможет — проверьте шумоподавление (fifine Genie, NVIDIA Broadcast)"),
+      (hint = "В запись идёт тишина. Выберите микрофон заново"),
+        (tip = "Windows микрофон слышит. Если выбор не поможет, проверьте шумоподавление: fifine Genie, NVIDIA Broadcast"),
         (warn = true);
     else if (m && m.volume < 0.5 && !s.micAgc)
-      (hint = `Громкость микрофона в Windows всего ${Math.round(m.volume * 100)}% — если вас тихо слышно, поднимите её или усиление ниже`), (warn = true);
-    $("#mic-hint").textContent = hint;
+      (hint = `Громкость микрофона в Windows всего ${Math.round(m.volume * 100)} %`), (tip = "Если вас тихо слышно, поднимите её или усиление ниже"), (warn = true);
+    showHint($("#mic-hint"), hint);
+    $("#mic-hint").title = tip;
     $("#mic-hint").classList.toggle("warn-text", warn && s.mic);
     $("#mic-hint").classList.toggle("link-text", fix && s.mic);
     $("#mic-hint").onclick = fix && s.mic ? () => api.call("open_mic_privacy").catch(() => {}) : null;
