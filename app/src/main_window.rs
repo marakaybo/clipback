@@ -157,10 +157,8 @@ pub fn create(app: &AppHandle, hidden: bool) -> tauri::Result<WebviewWindow> {
                 handle.exit(0);
             }
         }
-        WindowEvent::Resized(_) => {
-            if handle.get_webview_window(LABEL).is_some_and(|w| w.is_minimized().unwrap_or(false)) {
-                let _ = handle.emit_to(LABEL, "main-hidden", ());
-            }
+        WindowEvent::Resized(_) if handle.get_webview_window(LABEL).is_some_and(|w| w.is_minimized().unwrap_or(false)) => {
+            let _ = handle.emit_to(LABEL, "main-hidden", ());
         }
         _ => {}
     });

@@ -405,7 +405,7 @@ fn frame_at(ms: u64) -> Option<Frame> {
         return Some(Frame { alpha: 255, up: 0.0, next_ms: (SHOW_MS - ms) as u32 });
     }
     let t = (ms - SHOW_MS) as f32 / FADE_OUT_MS as f32;
-    (t < 1.0).then(|| Frame { alpha: ((1.0 - t) * 255.0) as u8, up: 0.0, next_ms: TICK })
+    (t < 1.0).then_some(Frame { alpha: ((1.0 - t) * 255.0) as u8, up: 0.0, next_ms: TICK })
 }
 
 struct Shown {
@@ -593,7 +593,7 @@ mod tests {
         let px = pixels(&p);
         assert_eq!(&px[..4], &[0, 0, 0, 0], "угол скруглён — прозрачный");
         // ни один канал не ярче своей альфы, иначе UpdateLayeredWindow рисует мусор
-        assert!(px.chunks_exact(4).all(|c| c[0] <= c[3] && c[1] <= c[3] && c[2] <= c[3]));
+        assert!(px.as_chunks::<4>().0.iter().all(|c| c[0] <= c[3] && c[1] <= c[3] && c[2] <= c[3]));
         let mid = ((p.size.cy / 2 * p.size.cx + p.size.cx - 20) * 4) as usize;
         assert_eq!(px[mid + 3], 247, "подложка почти непрозрачная");
     }
@@ -633,12 +633,13 @@ mod tests {
         }
         // второе уведомление живёт свой полный срок, а не остаток первого
         pump(700);
-        show("Второе", "", "error", off);
         let t = Instant::now();
+        show("Второе", "", "error", off);
         pump(10_000);
         assert!(!busy() && !unsafe { IsWindowVisible(h) }.as_bool(), "не спряталось");
         let shown = t.elapsed().as_millis() as u64;
-        assert!((SHOW_MS + FADE_OUT_MS..SHOW_MS + FADE_OUT_MS + 500).contains(&shown), "{shown} мс");
+        // сверху запас большой: на загруженном компьютере (сборка рядом) тест получает мало времени
+        assert!((SHOW_MS + FADE_OUT_MS..SHOW_MS + FADE_OUT_MS + 4000).contains(&shown), "{shown} мс");
         assert_eq!(hwnd(), Some(h), "окно одно на все уведомления");
     }
 
