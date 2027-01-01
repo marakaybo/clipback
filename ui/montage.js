@@ -493,8 +493,7 @@
         if (/отменено/.test(String(e))) h.toast("Сохранение отменено", "", "info");
         else h.toast("Не удалось сохранить монтаж", String(e), "error");
       } finally {
-        S.busy = false;
-        h.updateExport();
+        h.workDone();
       }
     }
 

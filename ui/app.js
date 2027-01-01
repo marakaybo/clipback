@@ -142,6 +142,14 @@ function main() {
     exportQuality: "original",
   };
 
+  // Спрятанное окно (оверлей, главное в трее или свёрнутое) ничего не читает и не декодирует:
+  // список перечитается и видео откроется, только когда окно покажут.
+  // __CLIPBACK_HIDDEN__ — программа запустилась сразу в трей.
+  let winHidden = MODE === "overlay" || !!window.__CLIPBACK_HIDDEN__;
+  let clipsDirty = false;
+  // видео отпущено, пока окно спрятано (см. parkMedia)
+  let parked = false;
+
   // ---------- уведомления в окне ----------
   // action: { label, run, ms } — кнопка в уведомлении (например, «Вернуть»)
   function toast(title, sub = "", icon = "info", action = null) {
@@ -241,7 +249,7 @@ function main() {
   // tick: тик буфера раз в 2 с — открытые настройки не перестраиваем (списки закрывались, поля теряли фокус)
   function renderState(tick) {
     const st = S.state;
-    if (!st) return;
+    if (!st || (tick && winHidden)) return;
     const s = st.settings;
     $("#rec-switch").checked = st.recording || st.starting;
     $("#set-recording").checked = st.recording || st.starting;
@@ -467,6 +475,12 @@ function main() {
   });
 
   async function loadClips(selectPath) {
+    if (winHidden) {
+      clipsDirty = true;
+      if (selectPath) S.pendingSelect = selectPath;
+      return;
+    }
+    clipsDirty = false;
     const list = await call("list_clips", {}, "Не удалось прочитать папку клипов");
     S.clips = list;
     // список мог измениться (удалили, обрезали, сохранили) — перестраиваем его всегда;
@@ -487,6 +501,7 @@ function main() {
       else {
         S.clip = next;
         markActiveClip();
+        unparkMedia();
       }
     } else {
       selectClip(next, true);
@@ -719,8 +734,7 @@ function main() {
         return;
       } finally {
         work.fail();
-        S.busy = false;
-        updateExport();
+        workDone();
       }
       // пока готовили, кнопку отпустили — второй раз копия уже готова, перетащится сразу
       if (!dragHeld) return toast("Файл готов", "Перетащите клип ещё раз", "check");
@@ -780,12 +794,21 @@ function main() {
     let currentUrl = "";
     let currentPath = "";
 
+    let abort = null; // обрывает ожидание кадра, когда окно прячут
     const once = (ev, ms) =>
       new Promise((res, rej) => {
-        const t = setTimeout(() => { v.removeEventListener(ev, ok); rej(new Error("timeout")); }, ms);
-        const ok = () => { clearTimeout(t); res(); };
+        const stop = (why) => { clearTimeout(t); v.removeEventListener(ev, ok); abort = null; rej(new Error(why)); };
+        const t = setTimeout(() => stop("timeout"), ms);
+        const ok = () => { clearTimeout(t); abort = null; res(); };
+        abort = () => stop("hidden");
         v.addEventListener(ev, ok, { once: true });
       });
+    const release = () => {
+      currentUrl = "";
+      currentPath = "";
+      v.removeAttribute("src");
+      v.load();
+    };
 
     async function pump() {
       if (busy) return;
@@ -820,11 +843,7 @@ function main() {
       busy = false;
       // очередь пуста — отпускаем файл, иначе его нельзя переименовать, заменить или удалить
       releaseTimer = setTimeout(() => {
-        if (busy || queue.length) return;
-        currentUrl = "";
-        currentPath = "";
-        v.removeAttribute("src");
-        v.load();
+        if (!busy && !queue.length) release();
       }, 3000);
     }
 
@@ -852,12 +871,14 @@ function main() {
       },
       forget(path) {
         for (const k of cache.keys()) if (k.startsWith(path + "|")) cache.delete(k);
-        if (currentPath === path) {
-          currentUrl = "";
-          currentPath = "";
-          v.removeAttribute("src");
-          v.load();
-        }
+        if (currentPath === path) release();
+      },
+      /// Окно спрятали: очередь бросаем, файл отпускаем сразу.
+      sleep() {
+        for (const job of queue.splice(0)) job.resolve(null);
+        clearTimeout(releaseTimer);
+        if (abort) abort();
+        release();
       },
     };
   })();
@@ -891,8 +912,69 @@ function main() {
   function releaseMedia() {
     setPlaying(false);
     trackAudio.set(null);
+    video.removeAttribute("poster");
     video.removeAttribute("src");
     video.load();
+  }
+
+  // ---------- спрятанное окно ----------
+  /// Окно спрятали: плеер отпускает файл и видеопамять. Клип, место и правки остаются,
+  /// последний кадр — на месте видео, чтобы при возврате не мелькал чёрный экран.
+  function parkMedia() {
+    const c = S.clip;
+    if (parked || !c || S.busy || (window.ImageEditor && window.ImageEditor.isOpen())) return;
+    setPlaying(false);
+    parked = true;
+    let frame = "";
+    try {
+      if (c.kind === "video" && video.videoWidth && video.readyState >= 2) {
+        const cv = document.createElement("canvas");
+        const k = Math.min(1, 1280 / video.videoWidth);
+        cv.width = Math.round(video.videoWidth * k);
+        cv.height = Math.round(video.videoHeight * k);
+        cv.getContext("2d").drawImage(video, 0, 0, cv.width, cv.height);
+        frame = cv.toDataURL("image/jpeg", 0.85);
+      }
+    } catch {} // кадра нет — вернёмся без него
+    releaseMedia();
+    if (frame) video.poster = frame;
+    trackAudio.sleep();
+    image.removeAttribute("src");
+    thumbs.sleep();
+  }
+  /// Окно показали: тот же клип на том же месте.
+  function unparkMedia() {
+    if (!parked) return;
+    parked = false;
+    const c = S.clip;
+    if (!c || c.broken) return;
+    if (c.kind === "shot") {
+      if (!c.demo) image.src = api.fileUrl(c.path);
+      return;
+    }
+    openVideo(c);
+    playTracks();
+  }
+  /// Кадры, которые не успели нарисоваться до того, как окно спрятали.
+  function resumeThumbs() {
+    if (S.clip && (tlBuiltW !== tlW() || $$("#thumbs .tslot").some((s) => !s.firstChild))) buildTimeline();
+    for (const el of $$("#clip-list .clip")) if (!el.querySelector(".thumb canvas, .thumb img")) thumbObserver.observe(el);
+  }
+  function openVideo(c) {
+    if (c.demo) return;
+    const url = mediaUrl(c);
+    if (video.getAttribute("src") !== url) {
+      mediaRetries = 0;
+      video.src = url;
+    }
+    video.playbackRate = S.speed;
+    video.currentTime = S.t;
+  }
+  /// Долгое действие закончилось. Если окно за это время спрятали — теперь можно отпустить видео.
+  function workDone() {
+    S.busy = false;
+    updateExport();
+    if (winHidden) parkMedia();
   }
 
   /// Выбрали другой файл, пока открыт редактор скриншота, — выходим из редактора.
@@ -910,6 +992,8 @@ function main() {
     const gone = fromReload && S.clip && !S.clips.some((x) => x.path === S.clip.path);
     if ((!c || !S.clip || c.path !== S.clip.path) && leaveEditor(() => selectClip(c, fromReload), gone)) return;
     const same = S.clip && c && S.clip.path === c.path && S.clip.modified === c.modified;
+    if (!same) video.removeAttribute("poster");
+    parked = false;
     S.clip = c;
     // открытая скрытая запись снова прячется, как только выбрали другой клип
     if (!c || S.unveiled !== c.path) S.unveiled = null;
@@ -965,15 +1049,7 @@ function main() {
       S.inT = last30 ? Math.max(0, c.duration - 30) : 0;
       S.t = S.inT;
     }
-    if (!c.demo) {
-      const url = mediaUrl(c);
-      if (video.getAttribute("src") !== url) {
-        mediaRetries = 0;
-        video.src = url;
-      }
-      video.playbackRate = S.speed;
-      video.currentTime = S.t;
-    }
+    openVideo(c);
     $("#tc-dur").textContent = fmt(c.duration);
     buildTimeline();
     updateAll();
@@ -1005,6 +1081,8 @@ function main() {
     api.call("frontend_log", { message: `video error ${video.error && video.error.code}: ${S.clip.path}` }).catch(() => {});
   });
   video.addEventListener("ended", () => setPlaying(false));
+  // настоящий кадр на месте — картинка-заместитель больше не нужна
+  video.addEventListener("seeked", () => video.removeAttribute("poster"));
 
   function setPlaying(p) {
     const c = S.clip;
@@ -1164,11 +1242,13 @@ function main() {
   const xToT = (x) => clamp((x / tlW()) * (S.clip ? S.clip.duration : 0), 0, S.clip ? S.clip.duration : 0);
 
   let tlToken = 0;
+  let tlBuiltW = 0;
   function buildTimeline() {
     const c = S.clip;
     const w = tlW();
-    if (!c || c.kind !== "video" || !w) return;
+    if (!c || c.kind !== "video" || !w || winHidden) return;
     const token = ++tlToken;
+    tlBuiltW = w;
 
     const ruler = $("#ruler");
     ruler.innerHTML = "";
@@ -1268,7 +1348,7 @@ function main() {
 
   // монтаж: несколько кусков одним файлом (ui/montage.js)
   const mt = window.Montage.create({
-    S, $, tl, tToX, xToT, seek, setPlaying, updateAll, updateExport, renderQuality, showProgress, work, toast, fmt, mb, api, loadClips, audioKeep, audioGains,
+    S, $, tl, tToX, xToT, seek, setPlaying, updateAll, updateExport, renderQuality, showProgress, work, workDone, toast, fmt, mb, api, loadClips, audioKeep, audioGains,
     quality: () => (S.exportQuality === "discord" ? `discord:${S.discordMb}` : S.exportQuality),
   });
 
@@ -1408,17 +1488,28 @@ function main() {
     paintWave(hi, p, "#4da8ff", g);
   }
 
+  let peaksWait = ""; // для какого файла звук уже разбирается
   async function drawPeaks(c) {
+    if (peaksWait === thumbKey(c)) return;
     const token = ++peaksToken;
-    if (!shownPeaks || shownPeaks.clip !== c) shownPeaks = null;
+    peaksWait = "";
+    if (shownPeaks && shownPeaks.key === thumbKey(c)) {
+      // тот же файл (например, изменился размер окна) — звук заново не разбираем
+      for (const row of $$("#tracks .track")) repaintTrack(row);
+      return;
+    }
+    shownPeaks = null;
+    peaksWait = thumbKey(c);
     let peaks;
     try {
       peaks = c.demo ? demoPeaks(c) : await api.call("audio_peaks", { path: c.path, bins: 600 });
     } catch {
       return;
+    } finally {
+      if (token === peaksToken) peaksWait = "";
     }
-    if (token !== peaksToken || S.clip !== c) return;
-    shownPeaks = Object.assign(peaks, { clip: c });
+    if (token !== peaksToken || !S.clip || thumbKey(S.clip) !== thumbKey(c)) return;
+    shownPeaks = Object.assign(peaks, { key: thumbKey(c) });
     for (const row of $$("#tracks .track")) repaintTrack(row);
     playTracks();
   }
@@ -1658,8 +1749,7 @@ function main() {
       else toast("Не удалось сохранить отрезок", String(e), "error");
       if (replace) selectClip(c);
     } finally {
-      S.busy = false;
-      updateExport();
+      workDone();
     }
   }
   $("#btn-export").onclick = exportClip;
@@ -1777,8 +1867,7 @@ function main() {
       if (cancelled(e)) toast("Копирование отменено", "", "info");
       else toast("Не удалось скопировать", String(e), "error");
     } finally {
-      S.busy = false;
-      updateExport();
+      workDone();
     }
   };
 
@@ -1806,8 +1895,7 @@ function main() {
       if (cancelled(e)) toast("Отменено", "", "info");
       else toast("Не удалось сделать копию", String(e), "error");
     } finally {
-      S.busy = false;
-      updateExport();
+      workDone();
     }
   }
   $("#btn-one").onclick = () => oneTrack([S.clip]);
@@ -2300,7 +2388,7 @@ function main() {
   // индикатор уровня: опрашиваем, пока открыта вкладка «Звук»
   let meterTimer = null;
   function syncMeter() {
-    const on = $("#settings").classList.contains("open") && $(".tab.active") && $(".tab.active").dataset.tab === "audio";
+    const on = !winHidden && $("#settings").classList.contains("open") && $(".tab.active") && $(".tab.active").dataset.tab === "audio";
     if (on && !meterTimer) {
       meterTimer = setInterval(async () => {
         let levels = [];
@@ -2525,20 +2613,37 @@ function main() {
     S.state.diskFree = x.diskFree;
     renderState(true);
   });
-  // спрятанное окно (оверлей, главное в трее) список не перечитывает — только когда его покажут
-  let winHidden = MODE === "overlay";
-  let clipsDirty = false;
-  const clipsChanged = () => {
-    if (winHidden) clipsDirty = true;
-    else loadClips();
-  };
-  const winShown = () => {
+  const clipsChanged = () => loadClips().catch(() => {});
+  function winShown() {
+    if (!winHidden) return;
     winHidden = false;
-    if (clipsDirty) { clipsDirty = false; loadClips(); }
-  };
+    renderState(true);
+    syncMeter();
+    if (clipsDirty) loadClips().catch(() => {}).finally(unparkMedia);
+    else unparkMedia();
+    resumeThumbs();
+  }
+  function winGone() {
+    winHidden = true;
+    setPlaying(false);
+    syncMeter();
+    // скрытая запись снова под «мылом»
+    if (S.unveiled) {
+      S.unveiled = null;
+      renderVeil();
+    }
+    parkMedia();
+  }
   api.on("clips-changed", clipsChanged);
   api.on("main-shown", winShown);
-  window.addEventListener("focus", winShown);
+  // Свёрнутое окно развернули — об этом говорит только фокус. Но фокус приходит и в окно,
+  // созданное спрятанным, поэтому сначала спрашиваем у самого окна, видно ли его.
+  async function checkShown() {
+    if (!winHidden || MODE !== "window") return;
+    const visible = await window.__TAURI__.window.getCurrentWindow().isVisible().catch(() => false);
+    if (visible) winShown();
+  }
+  window.addEventListener("focus", checkShown);
   api.on("clip-saved", (path) => {
     if (MODE === "browser") toast("Повтор сохранён", "", "replay");
     S.pendingSelect = path;
@@ -2558,16 +2663,18 @@ function main() {
       api.call("window_painted").catch(() => {});
     }));
     winHidden = false;
-    clipsDirty = false;
-    loadClips();
+    renderState(true);
+    syncMeter();
+    loadClips().catch(() => {}).finally(unparkMedia);
+    resumeThumbs();
   });
   api.on("overlay-hide", () => {
     document.documentElement.classList.remove("overlay-open");
     setPlaying(false);
   });
-  api.on("overlay-hidden", () => { winHidden = true; setPlaying(false); });
-  // главное окно закрыли в трей или свернули — видео не должно играть дальше
-  api.on("main-hidden", () => { winHidden = true; setPlaying(false); });
+  api.on("overlay-hidden", winGone);
+  // главное окно закрыли в трей или свернули
+  api.on("main-hidden", winGone);
   // щелчок мимо окна Clipback закрывает оверлей
   $("#backdrop").addEventListener("pointerdown", () => call("hide_overlay_cmd"));
 
@@ -2582,6 +2689,7 @@ function main() {
       toast("Нет связи с ядром", String(e), "error");
     }
     await loadClips().catch(() => {});
+    checkShown(); // страницу могли перезагрузить, когда окно уже открыто
     kickFrames();
   })();
 }

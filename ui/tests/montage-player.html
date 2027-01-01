@@ -38,7 +38,7 @@ async function test() {
     renderQuality() {}, fmt: (s, decimals) => s.toFixed(decimals),
     audioKeep: () => [1, 2], audioGains: () => [0.8, 1], mb: () => "1 МБ",
     quality: () => S.exportQuality === "discord" ? "discord:10" : S.exportQuality,
-    work: { start() {}, done: () => true },
+    work: { start() {}, done: () => true }, workDone: () => { S.busy = false; updateExport(); },
     api: { async call(command, args) {
       calls.push({ command, ...args });
       return { clip: { path: "result.mp4", size: 100 }, pieces: 3, duration: 35 };
