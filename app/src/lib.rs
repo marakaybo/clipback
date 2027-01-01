@@ -818,6 +818,13 @@ fn show_toast(app: &AppHandle, title: &str, sub: &str, icon: &str) {
     });
 }
 
+/// Что страница узнаёт о своём окне до загрузки. `__CLIPBACK_HIDDEN__` — окно создано спрятанным:
+/// пока его не показали, оно не читает клипы с диска и не разбирает кадры посреди игры.
+fn init_script(mode: &str, hidden: bool) -> String {
+    let flag = if hidden { " window.__CLIPBACK_HIDDEN__ = true;" } else { "" };
+    format!("window.__CLIPBACK_MODE__ = '{mode}';{flag}")
+}
+
 fn create_windows(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
     let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Clipback")
@@ -825,8 +832,11 @@ fn create_windows(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
         .min_inner_size(980.0, 620.0)
         .theme(Some(tauri::Theme::Dark))
         .background_color(tauri::window::Color(17, 18, 20, 255))
-        .initialization_script("window.__CLIPBACK_MODE__ = 'window';")
+        .initialization_script(init_script("window", start_hidden))
         .visible(!start_hidden)
+        // wry при создании переводит фокус в страницу: у спрятанного окна это отняло бы его
+        // у игры, а страница по событию focus решила бы, что её показали
+        .focused(!start_hidden)
         .center()
         .build()?;
     let handle = app.clone();
@@ -853,7 +863,7 @@ fn create_windows(app: &AppHandle, start_hidden: bool) -> tauri::Result<()> {
 
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("Clipback — оверлей")
-        .initialization_script("window.__CLIPBACK_MODE__ = 'overlay';")
+        .initialization_script(init_script("overlay", true))
         .transparent(true)
         .decorations(false)
         .shadow(false)
