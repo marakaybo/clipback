@@ -5,6 +5,7 @@
 use crate::capture::{texture_desc, Duplicator, Frame};
 use crate::convert::{create_frame_texture, Converter};
 use crate::encoder::{frame_pts, Encoder, EncoderSettings};
+use crate::freeze_watch::FreezeWatch;
 use crate::gpu::{self, Gpu};
 use crate::audio_watch::AudioWatch;
 use crate::mixer::{self, AudioConfig};
@@ -256,15 +257,14 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
 
     // Сторож захвата: Desktop Duplication иногда «замирает» (полноэкранная игра, смена режима
     // экрана) — ошибок нет, а новых кадров тоже нет, и в повтор шла одна и та же картинка.
-    // Если экран давно не обновлялся, а на мониторе игра во весь экран, — перезапускаем захват.
+    // Если экран давно не обновлялся, а на мониторе игра во весь экран, — перезапускаем захват
+    // (когда именно — см. `FreezeWatch`).
     // Раз в 10 минут пишем в журнал сводку: по ней видно, что происходило с захватом.
     let mon_rect = unsafe { g.output.GetDesc() }.map(|d| d.DesktopCoordinates).unwrap_or_default();
-    let mut last_new = Instant::now();
-    let mut last_kick = Instant::now();
+    let mut freeze = FreezeWatch::new(Instant::now());
     let mut last_watch = Instant::now();
     let mut stale_note: Option<Instant> = None; // когда писали «экран не обновляется»
     let mut stale_logged = false;
-    let mut kicks_in_row = 0u32;
     // игра, которая сейчас не попадает в захват (о ней уже сообщили)
     let mut blocked: Option<String> = None;
     let mut health = Health::new();
@@ -420,19 +420,17 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
                         continue;
                     }
                     health.image_frames += 1;
-                    let gap = last_new.elapsed();
-                    if gap > health.longest_gap {
-                        health.longest_gap = gap;
+                    let now = Instant::now();
+                    health.longest_gap = health.longest_gap.max(freeze.still(now));
+                    if let Some(r) = freeze.image(now) {
+                        if std::mem::take(&mut stale_logged) {
+                            crate::util::log(format!(
+                                "захват: кадры снова идут (не было {:.0} с, перезапусков захвата: {})",
+                                r.gap.as_secs_f64(),
+                                r.restarts
+                            ));
+                        }
                     }
-                    last_new = Instant::now();
-                    if stale_logged {
-                        stale_logged = false;
-                        crate::util::log(format!(
-                            "захват: кадры снова идут (не было {:.0} с, перезапусков захвата: {kicks_in_row})",
-                            gap.as_secs_f64()
-                        ));
-                    }
-                    kicks_in_row = 0;
                     let d = texture_desc(&tex);
                     let fd = texture_desc(&pipe.frame);
                     if (d.Width, d.Height) != (fd.Width, fd.Height) {
@@ -457,15 +455,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
         }
         if last_watch.elapsed() >= Duration::from_secs(1) {
             last_watch = Instant::now();
-            let stale = last_new.elapsed();
-            // перезапуск, который не помог, повторяем всё реже: 3, 6, 12, 24, 48 с
-            let kick_every = Duration::from_secs(3 << kicks_in_row.min(4));
-            if stale > Duration::from_secs(3) && last_kick.elapsed() > kick_every && !dup.waiting() {
+            if freeze.should_restart(last_watch) && !dup.waiting() {
                 if let Some(title) = crate::util::fullscreen_window_on(mon_rect) {
-                    last_kick = Instant::now();
-                    kicks_in_row += 1;
+                    let stale = freeze.still(last_watch);
+                    freeze.restarted(last_watch);
                     health.kicks += 1;
-                    dup.reset();
+                    dup.restart();
                     // в журнал — не чаще раза в 5 минут
                     if stale_note.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
                         stale_note = Some(Instant::now());

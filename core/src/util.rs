@@ -59,10 +59,18 @@ pub fn exe_path(pid: u32) -> Option<String> {
     crate::proctree::image_path(pid)
 }
 
+/// Обычное развёрнутое окно с заголовком. Если панель задач скрывается сама или её нет
+/// на этом мониторе, такое окно тоже закрывает весь экран, но это не игра (ChatGPT, браузер).
+/// У игр и видео во весь экран заголовка нет.
+fn plain_maximized(style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_MAXIMIZE};
+    style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
 /// Окно в фокусе закрывает весь прямоугольник `r` (игра во весь экран на этом мониторе)?
 /// Возвращает заголовок такого окна.
 pub fn fullscreen_window_on(r: windows::Win32::Foundation::RECT) -> Option<String> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowTextW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GWL_STYLE};
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -71,6 +79,9 @@ pub fn fullscreen_window_on(r: windows::Win32::Foundation::RECT) -> Option<Strin
         let mut w = windows::Win32::Foundation::RECT::default();
         GetWindowRect(hwnd, &mut w).ok()?;
         if !(w.left <= r.left && w.top <= r.top && w.right >= r.right && w.bottom >= r.bottom) {
+            return None;
+        }
+        if plain_maximized(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) {
             return None;
         }
         let mut buf = [0u16; 256];

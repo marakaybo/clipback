@@ -13,6 +13,7 @@ pub mod capture;
 pub mod convert;
 pub mod cursor;
 pub mod encoder;
+mod freeze_watch;
 pub mod gpu;
 pub mod hotkey;
 pub mod journal;

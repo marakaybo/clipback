@@ -38,6 +38,30 @@ fn retry_delay(losses_in_row: u32) -> Duration {
 
 /// Потери чаще, чем раз в столько, считаются идущими подряд.
 const LOSS_WINDOW: Duration = Duration::from_secs(10);
+
+/// Потери захвата подряд — только те, что устроила Windows. Перезапуски сторожа
+/// (`Duplicator::restart`) сюда не входят: неподвижная картинка — не потеря.
+#[derive(Default)]
+pub(crate) struct Losses {
+    in_row: u32,
+    last: Option<Instant>,
+}
+
+impl Losses {
+    /// Захват потерян. Возвращает, через сколько создавать его снова.
+    pub(crate) fn lost(&mut self, now: Instant) -> Duration {
+        let in_row = self.last.is_some_and(|t| now.duration_since(t) < LOSS_WINDOW);
+        self.in_row = if in_row { self.in_row + 1 } else { 1 };
+        self.last = Some(now);
+        retry_delay(self.in_row)
+    }
+
+    /// Потери идут одна за другой (5 подряд — несколько Alt+Tab так не выглядят).
+    pub(crate) fn keep_coming(&self, now: Instant) -> bool {
+        self.in_row >= 5 && self.last.is_some_and(|t| now.duration_since(t) < LOSS_WINDOW)
+    }
+}
+
 /// Пересоздать не вышло (например, открыт экран UAC) — следующая попытка через столько.
 const FAIL_RETRY: Duration = Duration::from_millis(250);
 
@@ -62,9 +86,7 @@ pub struct Duplicator {
     /// С какого момента захвата нет (пересоздание не удаётся).
     none_since: Option<Instant>,
     last_reopen: Option<Instant>,
-    /// Потери захвата подряд и время последней — для `retry_delay`.
-    losses_in_row: u32,
-    last_loss: Option<Instant>,
+    losses: Losses,
     /// Пока захвата нет — когда пробовать создать его снова.
     retry_at: Instant,
     /// Счётчики для журнала (сбрасывает тот, кто их пишет).
@@ -78,7 +100,7 @@ pub struct CapStats {
     pub resets: u32,
     /// Пересоздать не вышло.
     pub reset_fails: u32,
-    /// Захват потерян (Windows отобрала его, ошибки не проходят, сторож перезапустил).
+    /// Захват потерян (Windows отобрала его или ошибки не проходят).
     pub losses: u32,
     /// Ошибки при получении кадра.
     pub errors: u32,
@@ -108,8 +130,7 @@ impl Duplicator {
             name: unsafe { output.GetDesc() }.map(|d| crate::gpu::wide_to_string(&d.DeviceName)).unwrap_or_default(),
             none_since: None,
             last_reopen: None,
-            losses_in_row: 0,
-            last_loss: None,
+            losses: Losses::default(),
             retry_at: Instant::now(),
             stats: CapStats::default(),
         };
@@ -145,22 +166,19 @@ impl Duplicator {
     /// Захват потерян (или не оживает): закрываем его и назначаем следующую попытку.
     fn lose(&mut self) {
         let now = Instant::now();
-        let in_row = self.last_loss.is_some_and(|t| now.duration_since(t) < LOSS_WINDOW);
-        self.losses_in_row = if in_row { self.losses_in_row + 1 } else { 1 };
-        self.last_loss = Some(now);
         self.errors_in_row = 0;
         self.stats.losses += 1;
         self.drop_dup();
-        self.retry_at = now + retry_delay(self.losses_in_row);
+        self.retry_at = now + self.losses.lost(now);
     }
 
-    /// Захват теряется снова и снова (5 раз подряд — несколько Alt+Tab так не выглядят).
+    /// Захват теряется снова и снова.
     /// Так бывает, когда видеодрайвер выводит игру прямо на монитор, мимо рабочего стола
     /// Windows: эксклюзивный полноэкранный режим, а у OpenGL-игр на NVIDIA (Minecraft) —
     /// и окно без рамки. Desktop Duplication тогда получает кадр только при переподключении,
     /// Windows.Graphics.Capture — тоже ничего (проверено `examples/capture_probe.rs`).
     pub fn keeps_losing(&self) -> bool {
-        self.losses_in_row >= 5 && self.last_loss.is_some_and(|t| t.elapsed() < LOSS_WINDOW)
+        self.losses.keep_coming(Instant::now())
     }
 
     /// Захват сейчас закрыт и ждёт следующей попытки.
@@ -168,10 +186,12 @@ impl Duplicator {
         self.dup.is_none()
     }
 
-    /// Перезапустить захват (экран давно «стоит», а на нём игра во весь экран).
-    /// Это такая же потеря, как и остальные: частоту попыток ограничивает `retry_delay`.
-    pub fn reset(&mut self) {
-        self.lose();
+    /// Перезапустить захват (экран давно «стоит», а на нём игра во весь экран): закрыть
+    /// и сразу открыть. Это не потеря — частоту перезапусков ограничивает `FreezeWatch`.
+    /// Не вышло — `acquire` повторит сам.
+    pub fn restart(&mut self) {
+        self.errors_in_row = 0;
+        let _ = self.recreate();
     }
 
     /// Видеокарта сбросила устройство (драйвер перезапустился, игра «уронила» видеокарту) —

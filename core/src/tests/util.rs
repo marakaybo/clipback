@@ -42,3 +42,11 @@ fn game_folders_inside_clip_folder() {
     assert_eq!(clip_dir(out, Some(r"..\..\Windows"), true), out.join("....Windows"));
     assert_eq!(clip_dir(out, Some("a:b?."), true), out.join("ab"));
 }
+
+#[test]
+fn maximized_window_with_caption_is_not_fullscreen() {
+    assert!(plain_maximized(0x17CF_0000), "обычное развёрнутое окно");
+    assert!(!plain_maximized(0x16CF_0000), "окно с заголовком, но не развёрнутое");
+    assert!(!plain_maximized(0x9700_0000), "игра без рамки, созданная поверх развёрнутого окна");
+    assert!(!plain_maximized(0x9400_0000), "WS_POPUP — обычный полноэкранный режим");
+}
