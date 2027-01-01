@@ -292,6 +292,7 @@ fn capture_config(s: &Settings) -> Config {
         max_height: s.max_height,
         audio: s.audio_config(),
         cursor: s.record_cursor,
+        // СЛИЯНИЕ 0.6: когда в `Config` появится `mic_name`, добавить `mic_name: s.mic_name.clone()`
     }
 }
 

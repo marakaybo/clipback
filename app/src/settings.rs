@@ -285,7 +285,6 @@ impl Settings {
     }
 
     /// Настройки звука для ядра.
-    // СЛИЯНИЕ 0.6: когда в ядре появится `mic_name`, передать сюда `self.mic_name.clone()`.
     pub fn audio_config(&self) -> clipback_core::mixer::AudioConfig {
         let apps = if self.audio_mode == "advanced" {
             self.app_tracks
