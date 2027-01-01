@@ -16,6 +16,7 @@ mod replay_stage_bench;
 mod settings;
 mod sound;
 mod storage;
+mod toast;
 mod trash;
 mod update;
 mod widgets;
@@ -113,7 +114,6 @@ struct AppState {
     settings_path: PathBuf,
     /// Номер текущего запуска записи — события от старого рекордера игнорируются.
     generation: AtomicU64,
-    toast_seq: AtomicU64,
     overlay_seq: AtomicU64,
     /// Форма волны клипов: путь+время изменения -> пики дорожек.
     peaks: Mutex<std::collections::HashMap<String, Vec<Vec<f32>>>>,
@@ -133,7 +133,6 @@ impl AppState {
             inner: Mutex::new(Inner { settings, ..Default::default() }),
             settings_path: cfg_dir.join("settings.json"),
             generation: AtomicU64::new(0),
-            toast_seq: AtomicU64::new(0),
             overlay_seq: AtomicU64::new(0),
             peaks: Mutex::new(Default::default()),
             rec_item: Mutex::new(None),
@@ -792,39 +791,19 @@ fn show_cloaked(
     });
 }
 
-#[derive(Serialize, Clone)]
-struct ToastDto {
-    title: String,
-    sub: String,
-    icon: String,
-}
-
 /// Уведомление в углу экрана. Не забирает фокус — игра не свернётся.
 fn show_toast(app: &AppHandle, title: &str, sub: &str, icon: &str) {
-    let Some(w) = app.get_webview_window("toast") else { return };
-    let seq = st(app).toast_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = app.emit_to("toast", "toast", ToastDto { title: title.into(), sub: sub.into(), icon: icon.into() });
-    if let Ok(Some(m)) = w.primary_monitor() {
-        let scale = m.scale_factor();
-        let (tw, margin) = ((360.0 * scale) as i32, (20.0 * scale) as i32);
-        let _ = w.set_position(PhysicalPosition::new(m.position().x + m.size().width as i32 - tw - margin, m.position().y + margin));
-    }
-    show_cloaked(app, &w, move |a| st(a).toast_seq.load(Ordering::SeqCst) == seq);
-    if let Ok(h) = w.hwnd() {
-        winutil::show_no_activate(h.0 as isize);
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(3200));
-        // скрываем, только если за это время не появилось новое уведомление
-        if st(&app).toast_seq.load(Ordering::SeqCst) == seq {
-            if let Some(w) = app.get_webview_window("toast") {
-                if let Ok(h) = w.hwnd() {
-                    winutil::hide(h.0 as isize);
-                }
-            }
-        }
+    let (title, sub, icon) = (title.to_string(), sub.to_string(), icon.to_string());
+    let a = app.clone();
+    // окно и его таймер живут в главном потоке, а зовут нас отовсюду
+    let r = app.run_on_main_thread(move || {
+        let Ok(Some(m)) = a.primary_monitor() else { return };
+        let screen = toast::Screen { x: m.position().x, y: m.position().y, width: m.size().width as i32, scale: m.scale_factor() as f32 };
+        toast::show(&title, &sub, &icon, screen);
     });
+    if let Err(e) = r {
+        log(format!("уведомление: {e}"));
+    }
 }
 
 /// Что страница узнаёт о своём окне до загрузки. `__CLIPBACK_HIDDEN__` — окно создано спрятанным:
@@ -834,8 +813,9 @@ fn init_script(mode: &str, hidden: bool) -> String {
     format!("window.__CLIPBACK_MODE__ = '{mode}';{flag}")
 }
 
-/// Окна, которые живут всё время работы программы. Главного среди них нет — см. `main_window`.
-fn create_windows(app: &AppHandle) -> tauri::Result<()> {
+/// Единственное окно WebView, которое живёт всё время: главное — см. `main_window`,
+/// уведомления и значок записи рисуются без браузера.
+fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("Clipback — оверлей")
         .initialization_script(init_script("overlay", true))
@@ -856,29 +836,6 @@ fn create_windows(app: &AppHandle) -> tauri::Result<()> {
         }
     });
 
-    let toast = WebviewWindowBuilder::new(app, "toast", WebviewUrl::App("index.html".into()))
-        .title("Clipback — уведомление")
-        .initialization_script("window.__CLIPBACK_MODE__ = 'toast';")
-        .transparent(true)
-        .decorations(false)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .focused(false)
-        .focusable(false)
-        .visible(false)
-        .position(-10000.0, -10000.0)
-        .inner_size(360.0, 80.0)
-        .build()?;
-    // окно без рамки получает свой окончательный стиль при первом показе через Tauri;
-    // показываем его один раз за краем экрана (без фокуса — так создано), затем прячем
-    let _ = toast.show();
-    let _ = toast.hide();
-    if let Ok(h) = toast.hwnd() {
-        winutil::make_passive(h.0 as isize);
-        indicator::exclude_from_capture(h.0 as isize);
-    }
     // оверлей не должен попадать в повтор и скриншоты
     if let Ok(h) = overlay.hwnd() {
         indicator::exclude_from_capture(h.0 as isize);
@@ -1676,7 +1633,7 @@ async fn pick_folder(app: AppHandle, window: tauri::Window) -> Option<String> {
     d.blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Страница оверлея или уведомления нарисовала кадр после показа — снимаем «плащ».
+/// Страница оверлея нарисовала кадр после показа — снимаем «плащ».
 #[tauri::command]
 fn window_painted(window: tauri::Window) {
     if let Ok(h) = window.hwnd() {
@@ -1729,7 +1686,7 @@ fn quit_app(app: AppHandle) {
 /// собираем заново по её журналу, недописанный повтор не спасти — он уходит в корзину Windows.
 fn recover_parts(app: AppHandle) {
     std::thread::spawn(move || {
-        // окно уведомлений должно успеть загрузиться
+        // запуску программы (захват, окна) это не должно мешать
         std::thread::sleep(Duration::from_secs(3));
         let dir = out_dir(&app);
         for part in clips::stale_parts(&dir, Duration::from_secs(120)) {
@@ -1794,7 +1751,7 @@ pub fn run() {
         // главное окно открывается там же и того же размера, что в прошлый раз
         .plugin(
             tauri_plugin_window_state::Builder::new()
-                .with_denylist(&["overlay", "toast"])
+                .with_denylist(&["overlay"])
                 .with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE)
                 .build(),
         )
@@ -1825,7 +1782,7 @@ pub fn run() {
             if !start_hidden {
                 main_window::create(&handle, false)?;
             }
-            create_windows(&handle)?;
+            create_overlay(&handle)?;
             sync_autostart(&handle);
             watch_mic(handle.clone());
             power::start(&handle);
