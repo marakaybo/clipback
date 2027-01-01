@@ -5,7 +5,7 @@
 //! Расширенный режим: плюс отдельная дорожка на каждое выбранное приложение.
 
 use crate::aac::{AacEncoder, AudioPacket};
-use crate::audio::{self, Chunk, SourceKind, RATE};
+use crate::audio::{self, Chunk, MicLink, SourceKind, RATE};
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,7 +163,7 @@ impl Drop for AudioHub {
 }
 
 /// Запустить звук. Пакеты уходят в `out` как (номер дорожки, кадр AAC).
-pub fn start(cfg: &AudioConfig, t0: i64, out: Sender<(usize, AudioPacket)>) -> Result<Option<AudioHub>> {
+pub fn start(cfg: &AudioConfig, mic: MicLink, t0: i64, out: Sender<(usize, AudioPacket)>) -> Result<Option<AudioHub>> {
     let lay = layout(cfg);
     if lay.tracks.is_empty() {
         return Ok(None);
@@ -179,7 +179,7 @@ pub fn start(cfg: &AudioConfig, t0: i64, out: Sender<(usize, AudioPacket)>) -> R
         }
         // объекты Media Foundation живут в своём потоке — создаём их здесь
         match (0..lay.tracks.len()).map(|_| AacEncoder::new()).collect::<Result<Vec<_>>>() {
-            Ok(encoders) => mixer_loop(lay, encoders, t0, out, stop2),
+            Ok(encoders) => mixer_loop(lay, encoders, mic, t0, out, stop2),
             Err(e) => crate::util::log(format!("AAC: {e:#}")),
         }
     })?;
@@ -388,7 +388,7 @@ fn kind_name(k: &SourceKind) -> &'static str {
     }
 }
 
-fn mixer_loop(lay: Layout, mut encoders: Vec<AacEncoder>, t0: i64, out: Sender<(usize, AudioPacket)>, stop: Arc<AtomicBool>) {
+fn mixer_loop(lay: Layout, mut encoders: Vec<AacEncoder>, mic: MicLink, t0: i64, out: Sender<(usize, AudioPacket)>, stop: Arc<AtomicBool>) {
     {
         let now = Instant::now();
         *LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = lay
@@ -402,7 +402,7 @@ fn mixer_loop(lay: Layout, mut encoders: Vec<AacEncoder>, t0: i64, out: Sender<(
         .sources
         .iter()
         .enumerate()
-        .map(|(i, s)| audio::spawn_source(i, s.kind.clone(), t0, tx.clone(), stop.clone()))
+        .map(|(i, s)| audio::spawn_source(i, s.kind.clone(), mic.clone(), t0, tx.clone(), stop.clone()))
         .collect();
     drop(tx);
 

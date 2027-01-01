@@ -8,6 +8,7 @@ use crate::encoder::{frame_pts, Encoder, EncoderSettings};
 use crate::freeze_watch::FreezeWatch;
 use crate::gpu::{self, Gpu};
 use crate::audio_watch::AudioWatch;
+use crate::audio::{MicLink, MicState};
 use crate::mixer::{self, AudioConfig};
 use crate::live::{LiveRec, Msg};
 use crate::ring::Ring;
@@ -33,6 +34,8 @@ pub struct Config {
     /// Уменьшить картинку, если она выше этого значения (например, 1080).
     pub max_height: Option<u32>,
     pub audio: AudioConfig,
+    /// Имя выбранного микрофона (`audio.mic_device`) — по нему он найдётся, если его id пропал.
+    pub mic_name: Option<String>,
     /// Рисовать курсор мыши в записи.
     pub cursor: bool,
 }
@@ -47,6 +50,7 @@ impl Default for Config {
             out_dir: crate::util::videos_dir().join("Clipback"),
             max_height: None,
             audio: AudioConfig::default(),
+            mic_name: None,
             cursor: true,
         }
     }
@@ -87,6 +91,9 @@ pub enum Event {
     CaptureBlocked { game: String, exe: Option<String> },
     /// Кадры экрана снова идут.
     CaptureOk,
+    /// Сменилось состояние микрофона (приходит и первый раз — после запуска записи).
+    /// `name` — микрофон, который пишется.
+    MicState { state: MicState, name: Option<String> },
     Error { message: String },
 }
 
@@ -233,7 +240,8 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
     // One QPC epoch for WASAPI packets, DXGI presents and output deadlines.
     let t0 = crate::audio::qpc_now();
     let (atx, arx) = mpsc::channel();
-    let (mut hub, audio_error) = match mixer::start(&cfg.audio, t0, atx.clone()) {
+    let mic = MicLink { name: cfg.mic_name.clone(), notify: Some(mic_events(events.clone())) };
+    let (mut hub, audio_error) = match mixer::start(&cfg.audio, mic.clone(), t0, atx.clone()) {
         Ok(h) => (h, None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
@@ -476,7 +484,7 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             // пропуск в буфере и в записи заполнится тишиной); захват экрана не трогаем
             if hub.as_ref().is_some_and(|h| !h.alive()) && audio_watch.dead(Instant::now()) {
                 hub = None;
-                match mixer::start(&cfg.audio, t0, atx.clone()) {
+                match mixer::start(&cfg.audio, mic.clone(), t0, atx.clone()) {
                     Ok(h) => {
                         crate::util::log(format!("звук: поток звука остановился — перезапустил (раз подряд: {})", audio_watch.restarts()));
                         hub = h;
@@ -583,6 +591,12 @@ fn capture_loop(cfg: &Config, rx: &Receiver<Command>, events: &Sender<Event>) ->
             last_status = Instant::now();
         }
     }
+}
+
+fn mic_events(events: Sender<Event>) -> crate::audio::MicNotify {
+    Arc::new(move |state, name| {
+        let _ = events.send(Event::MicState { state, name });
+    })
 }
 
 fn push_video(ring: &mut Ring, live: &Option<LiveRec>, p: crate::encoder::Packet) {

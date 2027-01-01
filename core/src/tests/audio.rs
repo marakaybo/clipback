@@ -178,7 +178,7 @@ fn mic_clock_drift() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-        let o = open(&SourceKind::Mic(None), &en).unwrap();
+        let o = open(&SourceKind::Mic(None), None, &en).unwrap();
         let cap: IAudioCaptureClient = o.client.GetService().unwrap();
         o.client.Start().unwrap();
         let t0 = qpc_now();

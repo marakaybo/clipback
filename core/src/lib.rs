@@ -19,6 +19,7 @@ pub mod hotkey;
 pub mod journal;
 pub mod live;
 pub mod media;
+mod mic_watch;
 pub mod mux;
 pub mod recorder;
 pub mod mixer;

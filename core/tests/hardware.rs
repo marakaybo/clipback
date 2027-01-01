@@ -53,7 +53,7 @@ fn aac_alignment_probe() {
 #[test]
 #[ignore]
 fn audio_sources_deliver_sound() {
-    use clipback_core::audio::{list_mics, qpc_now, spawn_source, SourceKind};
+    use clipback_core::audio::{list_mics, qpc_now, spawn_source, MicLink, SourceKind};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     for m in list_mics().unwrap() {
@@ -72,7 +72,7 @@ fn audio_sources_deliver_sound() {
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let t0 = qpc_now();
-        let h = spawn_source(0, kind.clone(), t0, tx, stop.clone());
+        let h = spawn_source(0, kind.clone(), MicLink::default(), t0, tx, stop.clone());
         std::thread::sleep(std::time::Duration::from_secs(3));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         h.join().unwrap();
@@ -82,6 +82,49 @@ fn audio_sources_deliver_sound() {
         let first = chunks.first().map(|c| c.pos);
         let last = chunks.last().map(|c| c.pos + c.samples.len() as i64 / 2);
         println!("{kind:?}: кусков {}, кадров {frames} ({:.2} с), пик {peak:.5}, позиции {first:?}..{last:?}", chunks.len(), frames as f64 / 48000.0);
+    }
+}
+
+/// Выбранный микрофон пропал: сначала ищем его по имени, иначе пишем микрофон по умолчанию.
+///   cargo test --release --test hardware lost_mic -- --ignored --nocapture
+#[test]
+#[ignore]
+fn lost_mic_is_found_by_name_or_replaced() {
+    use clipback_core::audio::{list_mics, qpc_now, spawn_source, MicLink, MicState, SourceKind};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let mics = list_mics().unwrap();
+    let real = mics.iter().find(|m| m.is_default).expect("нет микрофона по умолчанию");
+    let gone = "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}".to_string();
+    // «Микрофон (fifine)» и «Микрофон (2- fifine)» — так Windows называет заведённый заново
+    let (head, tail) = real.name.split_once('(').expect("имя без скобок");
+    let renamed = match tail.split_once("- ") {
+        Some((n, rest)) if n.parse::<u32>().is_ok() => format!("{head}({rest}"),
+        _ => format!("{head}(2- {tail}"),
+    };
+    let mut cases = vec![
+        (Some(real.id.clone()), None, MicState::Ok),
+        (Some(gone.clone()), Some(renamed), MicState::Ok),
+        (Some(gone), Some("Микрофон (такого нет)".to_string()), MicState::Substitute),
+        (None, None, MicState::Ok),
+    ];
+    // настоящий пропавший id (из реестра), имя в настройках не сохранено — Windows его помнит
+    if let Ok(id) = std::env::var("CLIPBACK_TEST_DEAD_MIC") {
+        cases.push((Some(id), None, MicState::Ok));
+    }
+    for (id, name, want) in cases {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ntx, nrx) = std::sync::mpsc::channel();
+        let link = MicLink { name: name.clone(), notify: Some(Arc::new(move |s, n| ntx.send((s, n)).unwrap())) };
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = spawn_source(0, SourceKind::Mic(id.clone()), link, qpc_now(), tx, stop.clone());
+        std::thread::sleep(Duration::from_millis(2500)); // дольше проверки раз в 2 с: замена не должна дёргаться
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.join().unwrap();
+        let told: Vec<_> = nrx.try_iter().collect();
+        println!("{id:?} {name:?} -> {told:?}");
+        assert_eq!(told, vec![(want, Some(real.name.clone()))]);
+        assert!(rx.try_iter().map(|c| c.samples.len()).sum::<usize>() > 48_000, "звук не пришёл");
     }
 }
 
@@ -225,7 +268,7 @@ fn mic_levels_in_mixer() {
     }
     let cfg = AudioConfig { system: true, mic: true, ..AudioConfig::default() };
     let (tx, rx) = std::sync::mpsc::channel();
-    let hub = mixer::start(&cfg, clipback_core::audio::qpc_now(), tx).unwrap().expect("нет дорожек");
+    let hub = mixer::start(&cfg, Default::default(), clipback_core::audio::qpc_now(), tx).unwrap().expect("нет дорожек");
     for _ in 0..secs {
         std::thread::sleep(std::time::Duration::from_secs(1));
         for l in mixer::levels() {

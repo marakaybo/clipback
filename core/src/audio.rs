@@ -13,6 +13,9 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFre
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 
+pub use crate::mic_watch::{MicLink, MicNotify, MicState};
+use crate::mic_watch::{pick_mic, MicPick, MicReport, MicWatch};
+
 pub const RATE: u32 = 48_000;
 
 /// Кусок звука одного источника: `pos` — номер первого кадра на общей шкале (48 кГц от старта записи).
@@ -100,11 +103,42 @@ pub(crate) unsafe fn device_id(d: &IMMDevice) -> Result<String> {
     Ok(s)
 }
 
-pub(crate) unsafe fn device_name(d: &IMMDevice) -> String {
+unsafe fn friendly_name(d: &IMMDevice) -> Option<String> {
     d.OpenPropertyStore(STGM_READ)
         .and_then(|ps| ps.GetValue(&PKEY_Device_FriendlyName))
         .map(|v| v.to_string())
-        .unwrap_or_else(|_| "Неизвестное устройство".into())
+        .ok()
+        .filter(|n| !n.is_empty())
+}
+
+pub(crate) unsafe fn device_name(d: &IMMDevice) -> String {
+    friendly_name(d).unwrap_or_else(|| "Неизвестное устройство".into())
+}
+
+/// Микрофон, который сейчас надо писать: выбранный, он же под новым id или — если его нет —
+/// микрофон по умолчанию (см. `pick_mic`).
+unsafe fn find_mic(en: &IMMDeviceEnumerator, chosen: Option<&str>, name: Option<&str>) -> Result<(IMMDevice, MicState)> {
+    let default = || en.GetDefaultAudioEndpoint(eCapture, eConsole).context("в Windows нет микрофона");
+    let Some(id) = chosen else { return Ok((default()?, MicState::Ok)) };
+    let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    // отключённое устройство Windows тоже отдаёт по id, но открыть его нельзя — смотрим состояние
+    let dev = en.GetDevice(PCWSTR(w.as_ptr())).ok();
+    let active = dev.as_ref().is_some_and(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE));
+    if let (true, Some(d)) = (active, &dev) {
+        return Ok((d.clone(), MicState::Ok));
+    }
+    let mut others = Vec::new();
+    let col = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+    for i in 0..col.GetCount()? {
+        others.push(col.Item(i)?);
+    }
+    let names: Vec<String> = others.iter().map(|d| friendly_name(d).unwrap_or_default()).collect();
+    // имени в настройках может не быть (сохранены до 0.6) — Windows помнит его и у отключённого
+    let known = name.map(str::to_string).or_else(|| dev.as_ref().and_then(|d| friendly_name(d)));
+    match pick_mic(active, known.as_deref(), &names) {
+        MicPick::Renamed(i) => Ok((others.swap_remove(i), MicState::Ok)),
+        _ => Ok((default()?, MicState::Substitute)),
+    }
 }
 
 /// Формат устройства, который мы умеем читать.
@@ -364,8 +398,8 @@ impl Placer {
 
 /// Поток захвата одного источника. Работает, пока `stop` не выставлен.
 /// При ошибке (отключили наушники, приложение закрыли) пытается открыть источник снова,
-/// а пока его нет — держит ленту непрерывной тишиной.
-pub fn spawn_source(index: usize, kind: SourceKind, t0: i64, out: Sender<Chunk>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+/// а пока его нет — держит ленту непрерывной тишиной. `mic` нужен только микрофону.
+pub fn spawn_source(index: usize, kind: SourceKind, mic: MicLink, t0: i64, out: Sender<Chunk>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("clipback-audio-{index}"))
         .spawn(move || {
@@ -374,12 +408,14 @@ pub fn spawn_source(index: usize, kind: SourceKind, t0: i64, out: Sender<Chunk>,
             }
             let mut placer = Placer::new();
             let mut diag = Diag::new();
+            let mut watch = MicWatch::new(Instant::now());
+            let is_mic = matches!(kind, SourceKind::Mic(_));
             let mut last_err = String::new();
             while !stop.load(Ordering::Relaxed) {
                 // паника внутри захвата не должна молча убить источник: считаем её ошибкой
                 // и открываем источник заново (текст паники уже в журнале)
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_source(index, &kind, t0, &out, &stop, &mut placer, &mut diag)
+                    run_source(index, &kind, &mic, t0, &out, &stop, &mut placer, &mut diag, &mut watch)
                 }))
                 .unwrap_or_else(|_| {
                     placer = Placer::new();
@@ -389,7 +425,7 @@ pub fn spawn_source(index: usize, kind: SourceKind, t0: i64, out: Sender<Chunk>,
                     Ok(()) => last_err.clear(),
                     Err(e) => {
                         // одну и ту же ошибку пишем в журнал один раз
-                        let msg = format!("{e:#}");
+                        let msg = explain(&e);
                         if msg != last_err {
                             crate::util::log(format!("звук ({}): {msg}", kind.describe()));
                             last_err = msg;
@@ -398,6 +434,9 @@ pub fn spawn_source(index: usize, kind: SourceKind, t0: i64, out: Sender<Chunk>,
                         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(50));
                             fill_silence(index, t0, &out, &mut placer, 0);
+                        }
+                        if is_mic {
+                            mic.tell(watch.idle(Instant::now()));
                         }
                         if diag.since.elapsed() >= Diag::every() {
                             diag.report(&kind, &mut placer);
@@ -418,6 +457,40 @@ impl SourceKind {
             SourceKind::Mic(Some(_)) => "выбранный микрофон".into(),
             SourceKind::App(exe) => format!("приложение {exe}"),
         }
+    }
+}
+
+impl MicLink {
+    /// Состояние микрофона сменилось: в журнал и наружу.
+    fn tell(&self, report: Option<MicReport>) {
+        let Some((state, name)) = report else { return };
+        let used = name.as_deref().unwrap_or_default();
+        match state {
+            MicState::Ok => crate::util::log(format!("микрофон: пишется «{used}»")),
+            MicState::Substitute => crate::util::log(format!(
+                "микрофон: выбранного{} нет — пока пишу «{used}»",
+                self.name.as_ref().map(|n| format!(" «{n}»")).unwrap_or_default()
+            )),
+            MicState::Missing => crate::util::log("микрофон: звук не приходит ни от одного микрофона"),
+        }
+        if let Some(f) = &self.notify {
+            f(state, name);
+        }
+    }
+}
+
+/// Ошибка звука для журнала: у кодов WASAPI нет текста, поясняем частые.
+fn explain(e: &anyhow::Error) -> String {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    let why = e.chain().find_map(|c| c.downcast_ref::<windows::core::Error>()).and_then(|w| match w.code() {
+        AUDCLNT_E_DEVICE_INVALIDATED => Some("устройство отключили, или Windows завела его заново"),
+        AUDCLNT_E_DEVICE_IN_USE => Some("его занимает другая программа"),
+        E_ACCESSDENIED => Some("Windows не разрешает доступ"),
+        _ => None,
+    });
+    match why {
+        Some(why) => format!("{e:#} — {why}"),
+        None => format!("{e:#}"),
     }
 }
 
@@ -589,9 +662,11 @@ struct Opened {
     dev_id: String,
     event: Option<windows::Win32::Foundation::HANDLE>,
     pid: u32,
+    /// Для микрофона: выбранный это или замена, и его имя.
+    mic: Option<(MicState, String)>,
 }
 
-unsafe fn open(kind: &SourceKind, en: &IMMDeviceEnumerator) -> Result<Opened> {
+unsafe fn open(kind: &SourceKind, mic_name: Option<&str>, en: &IMMDeviceEnumerator) -> Result<Opened> {
     use windows::Win32::System::Threading::CreateEventW;
     if let SourceKind::App(exe) = kind {
         let pid = find_process(exe).with_context(|| format!("{exe} не запущено — дорожка включится, когда оно запустится"))?;
@@ -618,14 +693,13 @@ unsafe fn open(kind: &SourceKind, en: &IMMDeviceEnumerator) -> Result<Opened> {
             .context("захват приложения не открылся")?;
         let ev = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(ev)?;
-        return Ok(Opened { client, fmt: Fmt::F32, rate: RATE, ch: 2, block: 8, dev_id: String::new(), event: Some(ev), pid });
+        return Ok(Opened { client, fmt: Fmt::F32, rate: RATE, ch: 2, block: 8, dev_id: String::new(), event: Some(ev), pid, mic: None });
     }
-    let (device, flow) = match kind {
-        SourceKind::System => (en.GetDefaultAudioEndpoint(eRender, eConsole)?, eRender),
-        SourceKind::Mic(None) => (en.GetDefaultAudioEndpoint(eCapture, eConsole).context("в Windows нет микрофона")?, eCapture),
-        SourceKind::Mic(Some(id)) => {
-            let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
-            (en.GetDevice(PCWSTR(w.as_ptr())).context("выбранный микрофон не найден — отключён?")?, eCapture)
+    let (device, flow, state) = match kind {
+        SourceKind::System => (en.GetDefaultAudioEndpoint(eRender, eConsole)?, eRender, None),
+        SourceKind::Mic(id) => {
+            let (d, state) = find_mic(en, id.as_deref(), mic_name)?;
+            (d, eCapture, Some(state))
         }
         SourceKind::App(_) => unreachable!(),
     };
@@ -637,9 +711,10 @@ unsafe fn open(kind: &SourceKind, en: &IMMDeviceEnumerator) -> Result<Opened> {
     let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_100NS, 0, mix, None);
     CoTaskMemFree(Some(mix as *const _));
     let (fmt, rate, ch, block) = parsed?;
-    init.context("устройство не открылось — возможно, его занимает другая программа")?;
-    crate::util::log(format!("звук ({}): открыт «{}», {rate} Гц, каналов {ch}, {fmt:?}", kind.describe(), device_name(&device)));
-    Ok(Opened { client, fmt, rate, ch, block, dev_id, event: None, pid: 0 })
+    init.context("устройство не открылось")?;
+    let name = device_name(&device);
+    crate::util::log(format!("звук ({}): открыт «{name}», {rate} Гц, каналов {ch}, {fmt:?}", kind.describe()));
+    Ok(Opened { client, fmt, rate, ch, block, dev_id, event: None, pid: 0, mic: state.map(|s| (s, name)) })
 }
 
 /// Сводка об источнике звука раз в 5 минут — по ней видно, на каком шаге пропадает звук:
@@ -716,11 +791,25 @@ pub fn sane_time(qpc: i64, frames: u32, rate: u32, now: i64) -> i64 {
     }
 }
 
-fn run_source(index: usize, kind: &SourceKind, t0: i64, out: &Sender<Chunk>, stop: &AtomicBool, placer: &mut Placer, diag: &mut Diag) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn run_source(
+    index: usize,
+    kind: &SourceKind,
+    mic: &MicLink,
+    t0: i64,
+    out: &Sender<Chunk>,
+    stop: &AtomicBool,
+    placer: &mut Placer,
+    diag: &mut Diag,
+    watch: &mut MicWatch,
+) -> Result<()> {
     use windows::Win32::System::Threading::WaitForSingleObject;
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let o = open(kind, &en)?;
+        let o = open(kind, mic.name.as_deref(), &en)?;
+        if let Some((state, name)) = &o.mic {
+            watch.opened(*state, name.clone());
+        }
         if let SourceKind::App(exe) = kind {
             crate::util::log(format!("звук: пишу приложение {exe} (pid {})", o.pid));
         }
@@ -772,6 +861,9 @@ fn run_source(index: usize, kind: &SourceKind, t0: i64, out: &Sender<Chunk>, sto
                         diag.peak = diag.peak.max(l.abs()).max(r.abs());
                     }
                     last_packet = Instant::now();
+                    if is_mic {
+                        mic.tell(watch.packet(last_packet));
+                    }
 
                     let mut samples = Vec::with_capacity(frames as usize * 2 + 8);
                     rs.set_correction(placer.correction());
@@ -801,12 +893,11 @@ fn run_source(index: usize, kind: &SourceKind, t0: i64, out: &Sender<Chunk>, sto
                         None => std::thread::sleep(Duration::from_millis(5)),
                     }
                 }
-                if is_mic {
-                    if last_packet.elapsed() > MIC_STALL {
-                        note_reopen();
-                        diag.reopens += 1;
-                        return Ok(());
-                    }
+                if is_mic && last_packet.elapsed() > MIC_STALL {
+                    mic.tell(watch.idle(Instant::now()));
+                    note_reopen();
+                    diag.reopens += 1;
+                    return Ok(());
                 }
                 if diag.since.elapsed() >= Diag::every() {
                     diag.report(kind, placer);
@@ -815,9 +906,16 @@ fn run_source(index: usize, kind: &SourceKind, t0: i64, out: &Sender<Chunk>, sto
                     last_check = Instant::now();
                     match kind {
                         // сменилось устройство по умолчанию (подключили наушники) — переоткрываемся
-                        SourceKind::System | SourceKind::Mic(None) => {
-                            let flow = if *kind == SourceKind::System { eRender } else { eCapture };
-                            if let Ok(d) = en.GetDefaultAudioEndpoint(flow, eConsole) {
+                        SourceKind::System => {
+                            if let Ok(d) = en.GetDefaultAudioEndpoint(eRender, eConsole) {
+                                if device_id(&d).unwrap_or_default() != o.dev_id {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        // то же для микрофона; ещё мог вернуться выбранный или смениться его id
+                        SourceKind::Mic(id) => {
+                            if let Ok((d, _)) = find_mic(&en, id.as_deref(), mic.name.as_deref()) {
                                 if device_id(&d).unwrap_or_default() != o.dev_id {
                                     return Ok(());
                                 }
@@ -830,7 +928,6 @@ fn run_source(index: usize, kind: &SourceKind, t0: i64, out: &Sender<Chunk>, sto
                                 return Ok(());
                             }
                         }
-                        SourceKind::Mic(Some(_)) => {}
                     }
                 }
             }

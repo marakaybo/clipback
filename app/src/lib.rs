@@ -261,6 +261,7 @@ fn capture_config(s: &Settings) -> Config {
         out_dir: s.out_dir.clone(),
         max_height: s.max_height,
         audio: s.audio_config(),
+        mic_name: None,
         cursor: s.record_cursor,
     }
 }
@@ -551,6 +552,7 @@ fn forward_events(app: AppHandle, events: mpsc::Receiver<Event>, generation: u64
                 retry_recording_later(&app, generation);
                 return;
             }
+            Event::MicState { .. } => {}
             Event::Started { .. } => {}
         }
     }
